@@ -42,6 +42,7 @@ class DjangoModelMixin:
     # Provided by cooperating Component base class
     params: dict
     state: dict[str, Any]
+    locked_fields: ClassVar[frozenset[str] | list[str] | tuple[str, ...]]
 
     # Class default, because Component does not call this __init__ when the
     # mixin is listed after it
@@ -142,6 +143,7 @@ class DjangoModelMixin:
         form = form_class(data, instance=self.instance)
         if form.is_valid():
             self.instance = form.save()
+            self.state["pk"] = self.instance.pk
             return True, {}
         else:
             return False, form.errors.as_dict()
@@ -150,10 +152,14 @@ class DjangoModelMixin:
 
     def mount(self):
         """Load instance on mount."""
-        # Loaded first so that ModelFormComponent.mount() can fill the form from it
-        self.instance = self.get_instance()
+        # The base class's mount() runs first: it may set the params used to load
         self._call_next("mount")
+        self.instance = self.get_instance()
         self.populate_state_from_instance()
+        # ModelFormComponent.mount() has already run when it follows this mixin
+        populate_form = getattr(self, "populate_form_from_instance", None)
+        if populate_form is not None:
+            populate_form()
 
     def hydrate(self, state: dict):
         """Load instance on hydrate."""
@@ -161,6 +167,10 @@ class DjangoModelMixin:
         # Reload instance if PK in state
         if "pk" in state:
             self.params["pk"] = state["pk"]
+            self.instance = self.get_instance()
+        elif self.model and "pk" not in self.locked_fields:
+            # No pk means an unsaved record. A locked pk is missing for another
+            # reason, so save_instance() refuses rather than guess.
             self.instance = self.get_instance()
 
     def _call_next(self, method_name: str, *args) -> None:
@@ -178,8 +188,10 @@ class DjangoModelMixin:
         if not self.instance:
             return
 
-        # Add PK if instance is saved
-        if self.instance.pk:
+        # Add PK if instance is saved. An unsaved one may already have a pk, from
+        # a field default such as uuid4.
+        model_state = getattr(self.instance, "_state", None)
+        if self.instance.pk and not (model_state and model_state.adding):
             self.state["pk"] = self.instance.pk
 
         # Add fields defined in state_fields

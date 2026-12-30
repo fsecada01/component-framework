@@ -205,15 +205,6 @@ class ModelFormComponent(FormComponent):
         if not self.validated_data:
             return
 
-        # State without a pk means an unsaved record: start a new instance.
-        # A locked pk is missing for another reason, so do not guess.
-        if (
-            self.instance is None
-            and hasattr(self, "get_instance")
-            and "pk" not in self._locked_field_set()
-        ):
-            self.instance = self.get_instance()  # type: ignore[call-non-callable]  # provided by DjangoModelMixin via MRO
-
         # Update instance from validated data
         for field_name, value in self.validated_data.items():
             if hasattr(self.instance, field_name):
