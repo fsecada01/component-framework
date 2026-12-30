@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source.** Values, including `component_id`, are passed through the template
   context. All earlier versions are affected; apps that use this renderer
   should upgrade. `DjangoRenderer` and the Jinja renderers are not affected.
+- `{% component_js %}` escapes `<`, `>` and `&` in the component id and name it
+  writes into the script, as Django's `json_script` does.
 - **`permission_classes` are now enforced by every adapter.** One shared
   check, `has_component_permission()`, runs before a component is created in
   the FastAPI, Litestar, Flask, and Django endpoints, the streaming

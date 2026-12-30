@@ -10,6 +10,14 @@ from ..core import StateSerializer, has_component_permission, registry
 
 register = template.Library()
 
+# The same characters Django's json_script escapes
+_SCRIPT_ESCAPES = {ord(">"): "\\u003E", ord("<"): "\\u003C", ord("&"): "\\u0026"}
+
+
+def _js_literal(value: str | None) -> str:
+    """Encode a value as a JavaScript literal for use inside a script element."""
+    return json_module.dumps(value).translate(_SCRIPT_ESCAPES)
+
 
 @register.simple_tag(takes_context=True)
 def live_component(context: dict, name: str, **params) -> str:
@@ -110,8 +118,8 @@ def component_js(component_id: str, name: str | None = None) -> str:
     the server arrive.
     """
     # Safely encode the values for embedding in JavaScript
-    safe_id = json_module.dumps(str(component_id))
-    safe_name = json_module.dumps(None if name is None else str(name))
+    safe_id = _js_literal(str(component_id))
+    safe_name = _js_literal(None if name is None else str(name))
     js = f"""
     <script>
     (function() {{
