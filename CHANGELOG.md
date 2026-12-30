@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`permission_classes` are now enforced by every adapter.** One shared
+  check, `has_component_permission()`, runs before a component is created in
+  the FastAPI, Litestar, Flask, and Django endpoints, the streaming
+  endpoints, and all WebSocket handlers. Previously only the Django views
+  checked them. The Django render tags and `ComponentPageView` check them too.
+- The check fails closed: a permission class that cannot be instantiated,
+  raises, or is `async` denies access.
+- `BasePermission` is abstract. Its `has_permission()` used to return `True`.
+- `CacheMixin` uses the cache only after the permission check, and keeps
+  entries separate per authenticated user.
+- WebSocket broadcasts of a component event go only to subscribers the
+  component's permissions allow.
+
+### Changed
+
+Check these before upgrading:
+
+- **FastAPI, Litestar, Flask, and WebSocket apps must supply the user** for
+  components that declare `permission_classes`, or those requests get a 403
+  (over WebSocket, an error message). An access check on the route is not
+  enough on its own. See `docs/PERMISSIONS.md`.
+- A Django template that renders a component with `permission_classes` needs
+  `request` in its context, otherwise the tag renders nothing.
+  `ComponentPageView` leaves a denied component out of `components`.
+- A permission class that calls `super().has_permission()` on
+  `BasePermission` now gets `False`.
+- `push_update()` and `broadcast_component_update()` accept `component_cls`,
+  which limits delivery to permitted subscribers. Without it they still send
+  to every subscriber.
+- `CacheMixin`: `get_cache_key()` now receives the params from
+  `get_component_params()`; `post_process_result()` runs on cache hits as
+  well; params with no stable identity are not cached. Override
+  `get_cache_identity()` to share entries between users.
+- Defining a class with `CacheMixin` after the view class, which caches
+  nothing, issues a `RuntimeWarning`.
+- FastAPI and Flask component endpoints return the HTML fragment for requests
+  with an `HX-Request` header, as Litestar already did. Other requests still
+  get JSON.
+- An exception in a synchronous `FormComponent.on_submit()` is raised as
+  `ComponentError`, with the original as its cause, like any other handler.
+  A `ValueError` there therefore gives a 500, not a 400, in `ComponentView`.
+- On the async path `on_submit()` is called without arguments, as it already
+  was on the sync path.
+
+### Fixed
+
+- `FormComponent` validates submits on the async and streaming paths, not only
+  the synchronous one, and `async def on_submit()` is awaited.
+- `DjangoModelComponent` is a `Component`, so it can be created and dispatched
+  as documented.
+- `ModelFormComponent` works with `DjangoModelMixin` in either base order: the
+  form is filled from the instance, and a submit saves it. A new record's `pk`
+  is kept in state, so submitting again updates it.
+- `before_render()` runs once per streamed frame instead of twice.
+- `docs/CBV_GUIDE.md` showed the `CacheMixin` order that caches nothing.
+
 ## [0.6.0] - 2026-07-30
 
 First release published to PyPI. No behavioural change from `0.6.0b0` — the
