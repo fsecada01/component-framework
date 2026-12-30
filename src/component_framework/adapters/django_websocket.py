@@ -5,15 +5,26 @@ import logging
 from uuid import uuid4
 
 try:
+    from channels.db import database_sync_to_async
     from channels.generic.websocket import AsyncWebsocketConsumer
 except ImportError as e:
     from . import _require_extra
 
     raise _require_extra("channels", "django") from e
 
+from ..core import Component, has_component_permission
 from ..core.websocket import WebSocketConnection, ws_manager
 
 logger = logging.getLogger(__name__)
+
+
+class ScopeRequest:
+    """Minimal request object giving permission classes the Channels scope's user."""
+
+    def __init__(self, scope: dict):
+        self.scope = scope
+        self.user = scope.get("user")
+        self.session = scope.get("session")
 
 
 class DjangoWebSocketConnection(WebSocketConnection):
@@ -21,6 +32,13 @@ class DjangoWebSocketConnection(WebSocketConnection):
 
     def __init__(self, consumer: "ComponentConsumer"):
         self.consumer = consumer
+        self.request = ScopeRequest(getattr(consumer, "scope", None) or {})
+
+    async def has_permission(self, component_cls: type[Component]) -> bool:
+        """Run the check in a worker thread, because it may query the database."""
+        if not component_cls.permission_classes:
+            return True
+        return await database_sync_to_async(has_component_permission)(self.request, component_cls)
 
     async def send(self, data: dict):
         """Send JSON data to client."""
@@ -49,6 +67,10 @@ class ComponentConsumer(AsyncWebsocketConsumer):
                 path("ws/", ComponentConsumer.as_asgi()),
             ]),
         })
+
+    Wrap the ``URLRouter`` in ``channels.auth.AuthMiddlewareStack`` when any
+    component declares ``permission_classes``. Without it the scope has no user
+    and those components are denied.
     """
 
     def __init__(self, *args, **kwargs):
@@ -98,7 +120,12 @@ class ComponentConsumer(AsyncWebsocketConsumer):
 
 
 # Channel layer helper for broadcasting
-async def broadcast_component_update(component_id: str, html: str, state: dict):
+async def broadcast_component_update(
+    component_id: str,
+    html: str,
+    state: dict,
+    component_cls: type[Component] | None = None,
+):
     """
     Broadcast component update via WebSocket manager.
 
@@ -113,5 +140,8 @@ async def broadcast_component_update(component_id: str, html: str, state: dict):
             html=rendered_html,
             state={"status": "completed"}
         )
+
+    Pass ``component_cls`` for a component that declares ``permission_classes``,
+    so that only permitted subscribers receive the update.
     """
-    await ws_manager.push_update(component_id, html, state)
+    await ws_manager.push_update(component_id, html, state, component_cls)

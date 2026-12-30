@@ -6,7 +6,7 @@ from django import template
 from django.utils.html import escape
 from django.utils.safestring import mark_safe
 
-from ..core import StateSerializer, registry
+from ..core import StateSerializer, has_component_permission, registry
 
 register = template.Library()
 
@@ -20,11 +20,16 @@ def live_component(context: dict, name: str, **params) -> str:
         {% load components %}
         {% live_component "counter" initial=5 %}
         {% live_component "order_form" pk=order.id %}
+
+    Renders nothing when the component's ``permission_classes`` deny the
+    request. They need ``request`` in the template context.
     """
     # Get component class
     component_cls = registry.get(name)
     if not component_cls:
         return f"<!-- Component '{name}' not found -->"
+    if not has_component_permission(context.get("request"), component_cls):
+        return ""
 
     # Create component
     component = component_cls(**params)
@@ -60,6 +65,8 @@ def htmx_component(context: dict, name: str, **params) -> dict:
     component_cls = registry.get(name)
     if not component_cls:
         return {"error": f"Component '{name}' not found"}
+    if not has_component_permission(context.get("request"), component_cls):
+        return {"error": "Permission denied"}
 
     component = component_cls(**params)
     result = component.dispatch()
@@ -152,6 +159,8 @@ def cotton_component(context: dict, name: str, **attrs) -> str:
     component_cls = registry.get(name)
     if not component_cls:
         return f"<!-- Component '{name}' not found -->"
+    if not has_component_permission(context.get("request"), component_cls):
+        return ""
 
     # Create component
     component = component_cls(**attrs)

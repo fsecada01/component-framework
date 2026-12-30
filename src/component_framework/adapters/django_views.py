@@ -16,8 +16,7 @@ except ImportError as e:
 
     raise _require_extra("django", "django") from e
 
-from ..core import Component, StateSerializer, registry
-from ..core.permissions import AllowAny
+from ..core import Component, StateSerializer, has_component_permission, registry
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +43,8 @@ def component_view(request: HttpRequest, name: str) -> JsonResponse:
             return JsonResponse({"error": f"Component '{name}' not found"}, status=404)
 
         # Check component-level permissions
-        for perm_class in getattr(component_cls, "permission_classes", []) or [AllowAny]:
-            if not perm_class().has_permission(request, component_cls):
-                return JsonResponse({"error": "Permission denied"}, status=403)
+        if not has_component_permission(request, component_cls):
+            return JsonResponse({"error": "Permission denied"}, status=403)
 
         # Parse request data (supports both JSON and form-encoded)
         if request.content_type == "application/json":
@@ -167,9 +165,8 @@ class ComponentView(View):
         Returns a JsonResponse (403) if any permission class denies access,
         or None if all permissions are granted.
         """
-        for perm_class in getattr(component_cls, "permission_classes", []) or [AllowAny]:
-            if not perm_class().has_permission(request, component_cls):
-                return JsonResponse({"error": "Permission denied"}, status=403)
+        if not has_component_permission(request, component_cls):
+            return JsonResponse({"error": "Permission denied"}, status=403)
         return None
 
     def post(self, request: HttpRequest, name: str, **kwargs) -> JsonResponse:
@@ -407,6 +404,9 @@ class ComponentPageView(TemplateView):
     """
     Template view that renders a page with components.
 
+    A component whose ``permission_classes`` deny the request is left out of
+    ``components`` in the template context.
+
     Usage:
         class MyPageView(ComponentPageView):
             template_name = "my_page.html"
@@ -432,7 +432,7 @@ class ComponentPageView(TemplateView):
 
         for component_name, params in self.get_components().items():
             component_cls = registry.get(component_name)
-            if component_cls:
+            if component_cls and has_component_permission(self.request, component_cls):
                 # Add custom params
                 params = self.get_component_params(component_name, params)
 

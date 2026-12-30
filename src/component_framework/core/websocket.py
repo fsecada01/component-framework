@@ -3,15 +3,29 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from typing import Any
 
-from .component import StateSerializer
+from .component import Component, StateSerializer
+from .permissions import has_component_permission
 from .registry import registry
 
 logger = logging.getLogger(__name__)
 
 
 class WebSocketConnection(ABC):
-    """Abstract WebSocket connection."""
+    """
+    Abstract WebSocket connection.
+
+    Subclasses set :attr:`request` to the object that identifies the caller.
+    While it is None, permission classes that need a user deny access.
+    """
+
+    request: Any = None
+    """Object passed to permission classes, which read ``request.user``."""
+
+    async def has_permission(self, component_cls: type[Component]) -> bool:
+        """Return True if this connection may access *component_cls*."""
+        return has_component_permission(self.request, component_cls)
 
     @abstractmethod
     async def send(self, data: dict):
@@ -129,6 +143,11 @@ class ComponentWebSocketManager:
                 )
                 return
 
+            # Check component-level permissions
+            if not await connection.has_permission(component_cls):
+                await connection.send({"type": "error", "error": "Permission denied"})
+                return
+
             # Deserialize state (verified against the signing key when enabled)
             state = StateSerializer.load_untrusted(state_str)
 
@@ -145,19 +164,27 @@ class ComponentWebSocketManager:
 
             # Broadcast to subscribers (optional)
             if message.get("broadcast", False) and component_id:
-                await self.broadcast_update(component_id, result)
+                await self.broadcast_update(component_id, result, component_cls)
 
         except Exception as e:
             logger.exception("Error handling component event")
             await connection.send({"type": "error", "error": str(e)})
 
-    async def broadcast_update(self, component_id: str, update: dict):
+    async def broadcast_update(
+        self,
+        component_id: str,
+        update: dict,
+        component_cls: type[Component] | None = None,
+    ):
         """
         Broadcast component update to all subscribers.
 
         Args:
             component_id: Component to broadcast update for
             update: Update data (html, state, etc.)
+            component_cls: The component the update was rendered from. When
+                given, only connections its ``permission_classes`` allow
+                receive the update. Without it, every subscriber does.
         """
         if component_id not in self.component_subscribers:
             return
@@ -167,20 +194,30 @@ class ComponentWebSocketManager:
 
         # Send to all subscribers
         tasks = []
-        for connection_id in subscribers:
-            if connection_id in self.connections:
-                for conn in self.connections[connection_id]:
+        # Snapshots: permission checks may await while clients come and go.
+        for connection_id in tuple(subscribers):
+            for conn in tuple(self.connections.get(connection_id, ())):
+                if component_cls is None or await conn.has_permission(component_cls):
                     tasks.append(conn.send(message))
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
             logger.debug(f"Broadcasted update for {component_id} to {len(tasks)} connections")
 
-    async def push_update(self, component_id: str, html: str, state: dict):
+    async def push_update(
+        self,
+        component_id: str,
+        html: str,
+        state: dict,
+        component_cls: type[Component] | None = None,
+    ):
         """
         Push server-initiated update to component subscribers.
 
         Useful for external events (model updates, background jobs, etc.)
+
+        Pass *component_cls* for a component that declares
+        ``permission_classes``, so that only permitted subscribers receive it.
         """
         serialized_state = StateSerializer.serialize(state)
         update = {
@@ -188,7 +225,7 @@ class ComponentWebSocketManager:
             "html": html,
             "state": serialized_state,
         }
-        await self.broadcast_update(component_id, update)
+        await self.broadcast_update(component_id, update, component_cls)
 
 
 # Global manager instance

@@ -21,6 +21,8 @@ class LitestarWebSocketConnection(WebSocketConnection):
 
     def __init__(self, websocket: WebSocket):
         self.websocket = websocket
+        # Permission classes read `.user`, set by the host app's auth middleware.
+        self.request = websocket
 
     async def send(self, data: dict):
         """Send JSON data to client."""

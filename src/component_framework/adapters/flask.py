@@ -19,7 +19,7 @@ except ImportError as e:
 
     raise _require_extra("flask", "flask") from e
 
-from ..core import Renderer, StateSerializer, registry
+from ..core import Renderer, StateSerializer, has_component_permission, registry
 
 logger = logging.getLogger(__name__)
 
@@ -124,11 +124,16 @@ def component_view(name: str):
 
     Returns:
         A Flask JSON response with the rendered component, or a JSON error with
-        status 404 (unknown component), 400 (bad request), or 500.
+        status 404 (unknown component), 403 (permission denied), 400 (bad
+        request), or 500.
     """
     component_cls = registry.get(name)
     if not component_cls:
         return jsonify({"error": f"Component '{name}' not found"}), 404
+
+    # Check component-level permissions
+    if not has_component_permission(request, component_cls):
+        return jsonify({"error": "Permission denied"}), 403
 
     try:
         data = _parse_request_data()

@@ -128,4 +128,6 @@ class TestBroadcastUpdate:
         monkeypatch.setattr("component_framework.adapters.django_websocket.ws_manager", manager)
 
         await broadcast_component_update("comp-1", "<div>updated</div>", {"count": 5})
-        manager.push_update.assert_called_once_with("comp-1", "<div>updated</div>", {"count": 5})
+        manager.push_update.assert_called_once_with(
+            "comp-1", "<div>updated</div>", {"count": 5}, None
+        )

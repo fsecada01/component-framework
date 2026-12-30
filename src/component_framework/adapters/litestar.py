@@ -12,7 +12,7 @@ except ImportError as e:
 
     raise _require_extra("litestar", "litestar") from e
 
-from ..core import StateSerializer, registry
+from ..core import StateSerializer, has_component_permission, registry
 from ..core.streaming import StreamingComponent, format_sse_frame
 
 logger = logging.getLogger(__name__)
@@ -113,6 +113,10 @@ async def component_endpoint(name: str, request: Request) -> Response:
         if not component_cls:
             raise HTTPException(status_code=404, detail=f"Component '{name}' not found")
 
+        # Check component-level permissions
+        if not has_component_permission(request, component_cls):
+            raise HTTPException(status_code=403, detail="Permission denied")
+
         data = await _parse_request_data(request)
         params, event, payload, state = _extract_params(data)
 
@@ -146,6 +150,10 @@ async def stream_component_endpoint(name: str, request: Request) -> Stream:
     component_cls = registry.get(name)
     if not component_cls:
         raise HTTPException(status_code=404, detail=f"Component '{name}' not found")
+
+    # Check component-level permissions
+    if not has_component_permission(request, component_cls):
+        raise HTTPException(status_code=403, detail="Permission denied")
 
     if not issubclass(component_cls, StreamingComponent):
         raise HTTPException(

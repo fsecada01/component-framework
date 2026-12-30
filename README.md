@@ -182,7 +182,7 @@ register_component_routes(app)            # POST /components/<name>
 - `FormComponent` — Pydantic-validated forms with field-level errors, state kept in sync
 - `SlotComponent` / `CompositeComponent` — named slots and composing components from named children, with context propagation
 - `StreamingComponent` — SSE endpoints for long-running operations with intermediate renders (FastAPI, Litestar, Django)
-- Permission classes — `AllowAny`, `IsAuthenticated`, `IsStaff`, `IsSuperuser`, `DjangoModelPermission`; checked automatically wherever a component declares `permission_classes`
+- Permission classes — `AllowAny`, `IsAuthenticated`, `IsStaff`, `IsSuperuser`, `DjangoModelPermission`; checked by every HTTP adapter, WebSocket handler, and Django render tag wherever a component declares `permission_classes`. The host app supplies the user — see [Component permissions](https://github.com/fsecada01/component-framework/blob/master/docs/PERMISSIONS.md)
 - `ComponentTestCase` — mount components and dispatch events in tests without a running server; `dispatch_event()`, `mount_component()`, `assert_state()`, `assert_rendered()`
 
 **Security**
