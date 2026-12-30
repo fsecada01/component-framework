@@ -12,6 +12,7 @@ from component_framework.adapters.django_websocket import (
     DjangoWebSocketConnection,
     broadcast_component_update,
 )
+from component_framework.core import Component
 from component_framework.core.websocket import ComponentWebSocketManager
 
 # ---------- DjangoWebSocketConnection ----------
@@ -127,7 +128,7 @@ class TestBroadcastUpdate:
         manager.push_update = AsyncMock()
         monkeypatch.setattr("component_framework.adapters.django_websocket.ws_manager", manager)
 
-        await broadcast_component_update("comp-1", "<div>updated</div>", {"count": 5})
+        await broadcast_component_update("comp-1", "<div>updated</div>", {"count": 5}, Component)
         manager.push_update.assert_called_once_with(
-            "comp-1", "<div>updated</div>", {"count": 5}, None
+            "comp-1", "<div>updated</div>", {"count": 5}, Component
         )

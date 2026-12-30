@@ -2,6 +2,7 @@
 
 import pytest
 
+from component_framework.core.component import Component
 from component_framework.core.renderer import Renderer
 from component_framework.core.websocket import (
     ComponentWebSocketManager,
@@ -158,7 +159,7 @@ class TestBroadcasting:
         manager.subscribe("conn-1", "comp-1")
         manager.subscribe("conn-2", "comp-1")
 
-        await manager.broadcast_update("comp-1", {"html": "<div>updated</div>"})
+        await manager.broadcast_update("comp-1", {"html": "<div>updated</div>"}, Component)
         assert len(conn1.sent_messages) == 1
         assert len(conn2.sent_messages) == 1
         assert conn1.sent_messages[0]["type"] == "component_update"
@@ -166,7 +167,7 @@ class TestBroadcasting:
     @pytest.mark.asyncio
     async def test_broadcast_no_subscribers(self, manager):
         # Should not raise
-        await manager.broadcast_update("comp-1", {"html": "<div>test</div>"})
+        await manager.broadcast_update("comp-1", {"html": "<div>test</div>"}, Component)
 
     @pytest.mark.asyncio
     async def test_push_update(self, manager):
@@ -174,7 +175,7 @@ class TestBroadcasting:
         await manager.connect(conn, "conn-1")
         manager.subscribe("conn-1", "comp-1")
 
-        await manager.push_update("comp-1", "<div>pushed</div>", {"count": 5})
+        await manager.push_update("comp-1", "<div>pushed</div>", {"count": 5}, Component)
         assert len(conn.sent_messages) == 1
         msg = conn.sent_messages[0]
         assert msg["type"] == "component_update"

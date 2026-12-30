@@ -1,6 +1,7 @@
 """Comprehensive integration tests for CacheMixin."""
 
 import json
+from datetime import UTC, time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -523,6 +524,7 @@ class TestCacheAccessControl:
         for pk in (1, 2, 1):
             request = _mount_request(rf)
             request.user = User(pk=pk, username="same")
+            request.user._state.adding = False
             assert AccountView.as_view()(request, name="page").status_code == 200
         assert mounts == [1, 2]
 
@@ -533,6 +535,41 @@ class TestCacheAccessControl:
 
         assert post(ObjectView).status_code == 200
         assert post(ObjectView).status_code == 200
+        assert page.mounts == 2
+
+    def test_aware_time_param_is_not_cached(self, post, page):
+        class TimeView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"at": time(9, 30, tzinfo=UTC)}
+
+        assert post(TimeView).status_code == 200
+        assert post(TimeView).status_code == 200
+        assert page.mounts == 2
+
+    def test_unsaved_instance_with_a_default_pk_is_not_cached(self, post, page):
+        class DraftView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"draft": User(pk=7)}
+
+        post(DraftView)
+        post(DraftView)
+        assert page.mounts == 2
+
+    def test_user_types_with_the_same_pk_have_separate_entries(self, post, page):
+        class FixedKeyView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"owner": type(request.user).__name__}
+
+            def get_cache_key(self, name, params, state):
+                return "fixed"
+
+        class Customer(SimpleNamespace):
+            pass
+
+        customer = Customer(pk=1, is_authenticated=True)
+        for user in (User(pk=1), customer, User(pk=1), customer):
+            state = json.loads(json.loads(post(FixedKeyView, user).content)["state"])
+            assert state["owner"] == type(user).__name__
         assert page.mounts == 2
 
     def test_entry_from_older_release_is_ignored(self, post, page):

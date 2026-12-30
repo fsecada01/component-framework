@@ -119,12 +119,9 @@ class ComponentConsumer(AsyncWebsocketConsumer):
             await self.send(text_data=json.dumps({"type": "error", "error": str(e)}))
 
 
-# Channel layer helper for broadcasting
+# Channel layer helpers for broadcasting
 async def broadcast_component_update(
-    component_id: str,
-    html: str,
-    state: dict,
-    component_cls: type[Component] | None = None,
+    component_id: str, html: str, state: dict, component_cls: type[Component]
 ):
     """
     Broadcast component update via WebSocket manager.
@@ -138,10 +135,19 @@ async def broadcast_component_update(
         await broadcast_component_update(
             component_id="order-123",
             html=rendered_html,
-            state={"status": "completed"}
+            state={"status": "completed"},
+            component_cls=OrderComponent,
         )
 
-    Pass ``component_cls`` for a component that declares ``permission_classes``,
-    so that only permitted subscribers receive the update.
+    Only subscribers that ``component_cls.permission_classes`` allow receive it.
     """
     await ws_manager.push_update(component_id, html, state, component_cls)
+
+
+async def broadcast_public_component_update(component_id: str, html: str, state: dict):
+    """
+    Broadcast an update to every subscriber, with no permission check.
+
+    Use only for content that anyone may see.
+    """
+    await ws_manager.push_public_update(component_id, html, state)

@@ -19,7 +19,8 @@ The check runs before the component is created, on every path:
 |---|---|
 | FastAPI, Litestar, Flask, and Django endpoints, including `/stream` | HTTP 403 |
 | WebSocket `component_event` | `{"type": "error", "error": "Permission denied"}` |
-| WebSocket broadcast of a component event | That subscriber is skipped |
+| WebSocket broadcast or push of an update | That subscriber is skipped |
+| Child component in a slot | The slot is an empty string |
 | `{% live_component %}`, `{% cotton_component %}` | Renders nothing |
 | `ComponentPageView` | The component is left out of `components` |
 
@@ -79,11 +80,47 @@ class IsEditor(BasePermission):
         return request.user.is_authenticated and request.user.role == "editor"
 ```
 
-`has_permission` must be synchronous. Access is denied, and the reason logged,
-if the class does not implement it, if it raises, or if it is `async`.
+`has_permission` must be synchronous and return `True` to allow access. Any
+other result denies it, including other truthy values. Access is also denied if
+the class does not implement the method or if it raises. `DjangoModelPermission`
+denies when the component has no `permission_required`.
 
-## Server-initiated updates
+## Children in slots
 
-`push_update()` and `broadcast_component_update()` do not know which component
-the HTML came from. Pass `component_cls` for a component with permissions,
-otherwise every subscriber to that component id receives the update.
+A child placed with `fill_slot()` or `compose()` is checked against the same
+request as its parent when the slot is rendered. If you dispatch a component
+yourself, set the request first, otherwise children that need a user are left
+out:
+
+```python
+component = Dashboard()
+component.permission_request = request
+result = component.dispatch()
+```
+
+`CacheMixin` does not cache a component that has a child with
+`permission_classes`. HTML that a component renders by calling a child's
+`render()` or `dispatch()` itself is not checked.
+
+On a WebSocket, slot children are checked in the event loop. With Django, a
+check that queries the database there raises, so the child is left out.
+
+## WebSocket updates
+
+Any client can subscribe to any component id. What it receives depends on who
+sends the update:
+
+- **From the server:** `push_update()`, `broadcast_update()`, and
+  `broadcast_component_update()` require `component_cls`, the component the
+  HTML was rendered from, and skip subscribers it does not allow. For content
+  anyone may see, `push_public_update()` and
+  `broadcast_public_component_update()` send to every subscriber.
+- **From another client,** through `"broadcast": true` on an event: only
+  subscribers that named the same component receive it, and only if they may
+  see it and every slot child in it. Name the component when subscribing:
+
+```json
+{"type": "subscribe", "component_id": "order-1", "component": "order"}
+```
+
+`{% component_js component_id "order" %}` sends that message.

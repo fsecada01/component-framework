@@ -12,6 +12,7 @@ pytest.importorskip("litestar")
 pytest.importorskip("flask")
 
 from django.contrib.auth.models import AnonymousUser
+from django.core.cache import cache
 from django.test import RequestFactory
 from fastapi import FastAPI
 from fastapi.testclient import TestClient as FastAPIClient
@@ -20,19 +21,26 @@ from flask import request as flask_request
 from litestar import Litestar, WebSocket, websocket
 from litestar.testing import TestClient as LitestarClient
 
+from component_framework.adapters import django_websocket, fastapi_websocket, litestar_websocket
 from component_framework.adapters import fastapi as fastapi_adapter
-from component_framework.adapters import fastapi_websocket, litestar_websocket
 from component_framework.adapters import flask as flask_adapter
 from component_framework.adapters import litestar as litestar_adapter
-from component_framework.adapters.django_views import ComponentPageView, component_view
+from component_framework.adapters.django_views import (
+    CacheMixin,
+    ComponentPageView,
+    ComponentView,
+    component_view,
+)
 from component_framework.adapters.django_websocket import (
     ComponentConsumer,
     DjangoWebSocketConnection,
     ScopeRequest,
+    broadcast_component_update,
 )
 from component_framework.core import Component, Renderer, StreamingComponent
 from component_framework.core.permissions import (
     BasePermission,
+    DjangoModelPermission,
     IsAuthenticated,
     IsStaff,
     has_component_permission,
@@ -40,6 +48,7 @@ from component_framework.core.permissions import (
 from component_framework.core.registry import ComponentRegistry
 from component_framework.core.websocket import ComponentWebSocketManager, WebSocketConnection
 from component_framework.templatetags.components import (
+    component_js,
     cotton_component,
     htmx_component,
     live_component,
@@ -53,7 +62,7 @@ USERS = {"staff": STAFF, "member": MEMBER, "anonymous": AnonymousUser()}
 
 class MockRenderer(Renderer):
     def render(self, template_name: str, context: dict) -> str:
-        return template_name
+        return template_name + "".join(context["slots"].values())
 
 
 class Protected(Component):
@@ -74,12 +83,34 @@ class Public(Component):
     template_name = "public-content"
 
 
+class Middle(Component):
+    template_name = "middle-content"
+
+    def mount(self):
+        super().mount()
+        self.fill_slot("inner", Protected())
+
+
+class Parent(StreamingComponent):
+    """A public component with a protected child, directly and one level down."""
+
+    template_name = "parent-content"
+
+    def mount(self):
+        super().mount()
+        middle = Middle()
+        middle.mount()
+        self.fill_slot("direct", Protected())
+        self.fill_slot("nested", middle)
+
+
 @pytest.fixture(autouse=True)
 def registry(monkeypatch):
     reg = ComponentRegistry()
     reg.register("protected")(Protected)
     reg.register("protected_stream")(ProtectedStream)
     reg.register("public")(Public)
+    reg.register("parent")(Parent)
     for module in (
         "adapters.django_views",
         "adapters.fastapi",
@@ -287,7 +318,7 @@ class TestBroadcast:
         staff, member = FakeConnection(STAFF), FakeConnection(MEMBER)
         for connection, connection_id in ((staff, "staff"), (member, "member")):
             await manager.connect(connection, connection_id)
-            manager.subscribe(connection_id, "c1")
+            manager.subscribe(connection_id, "c1", "protected")
         return manager, staff, member
 
     async def test_event_broadcast_reaches_only_permitted_subscribers(self, subscribed):
@@ -302,10 +333,59 @@ class TestBroadcast:
         assert len(staff.sent) == 1
         assert member.sent == []
 
-    async def test_push_update_without_component_class_reaches_all(self, subscribed):
+    @pytest.mark.parametrize("args", [(), (None,), ("protected",)])
+    async def test_push_update_requires_a_component_class(self, subscribed, args):
         manager, staff, member = subscribed
-        await manager.push_update("c1", "<p>x</p>", {})
-        assert len(staff.sent) == len(member.sent) == 1
+        with pytest.raises(TypeError):
+            await manager.push_update("c1", "<p>x</p>", {}, *args)
+        with pytest.raises(TypeError):
+            await manager.broadcast_update("c1", {"html": "<p>x</p>"}, *args)
+        with pytest.raises(TypeError):
+            await broadcast_component_update("c1", "<p>x</p>", {}, *args)
+        assert staff.sent == member.sent == []
+
+    async def test_public_update_reaches_all(self, subscribed, monkeypatch):
+        manager, staff, member = subscribed
+        monkeypatch.setattr("component_framework.adapters.django_websocket.ws_manager", manager)
+        await manager.push_public_update("c1", "<p>x</p>", {})
+        await django_websocket.broadcast_public_component_update("c1", "<p>x</p>", {})
+        assert len(staff.sent) == len(member.sent) == 2
+
+    async def test_event_broadcast_reaches_only_subscribers_of_that_component(self, subscribed):
+        manager, staff, member = subscribed
+        await manager.handle_message(member, "member", component_event("public", broadcast=True))
+        assert staff.sent == []
+        assert len(member.sent) == 1  # the reply
+
+    async def test_subscribe_message_names_the_component(self):
+        manager = ComponentWebSocketManager()
+        named, unnamed, left = FakeConnection(), FakeConnection(), FakeConnection()
+        subscribe = {"type": "subscribe", "component_id": "c1"}
+        for connection, connection_id, message in (
+            (named, "named", {**subscribe, "component": "public"}),
+            (unnamed, "unnamed", subscribe),
+            (left, "left", {**subscribe, "component": "public"}),
+        ):
+            await manager.connect(connection, connection_id)
+            await manager.handle_message(connection, connection_id, message)
+            connection.sent.clear()
+        await manager.handle_message(left, "left", {**subscribe, "type": "unsubscribe"})
+        left.sent.clear()
+
+        await manager.handle_message(named, "named", component_event("public", broadcast=True))
+        assert [m["type"] for m in named.sent] == ["component_update"] * 2
+        assert unnamed.sent == left.sent == []
+
+    async def test_disconnect_removes_the_named_subscription(self, subscribed):
+        manager, staff, _ = subscribed
+        await manager.disconnect("staff")
+        await manager.connect(staff, "staff")
+        manager.subscribe("staff", "c1")
+        await manager.broadcast_update("c1", {"html": "x"}, Protected)
+        assert len(staff.sent) == 1
+        staff.sent.clear()
+        await manager.handle_message(staff, "staff", component_event("protected", broadcast=True))
+        assert len(staff.sent) == 1  # the reply
 
 
 class TestServerSideRendering:
@@ -337,6 +417,16 @@ class TestServerSideRendering:
 # ---------- The shared check fails closed ----------
 
 
+class Truthy(BasePermission):
+    def has_permission(self, request, component_cls):
+        return "yes"
+
+
+class AsyncGenerator(BasePermission):
+    async def has_permission(self, request, component_cls):
+        yield True
+
+
 class MisnamedMethod(BasePermission):
     def has_permision(self, request, component_cls):
         return True
@@ -357,7 +447,10 @@ class TestSharedCheck:
         with pytest.raises(TypeError):
             BasePermission()
 
-    @pytest.mark.parametrize("permission", [MisnamedMethod, Raises, AsyncCheck])
+    @pytest.mark.parametrize(
+        "permission",
+        [MisnamedMethod, Raises, AsyncCheck, AsyncGenerator, Truthy, DjangoModelPermission],
+    )
     def test_unusable_permission_denies(self, permission):
         class Comp(Component):
             permission_classes = [permission]
@@ -379,3 +472,88 @@ class TestSharedCheck:
 
         request = RequestFactory().post("/", data="{}", content_type="application/json")
         assert component_view(request, "misnamed").status_code == 403
+
+
+# ---------- Children in slots ----------
+
+
+class TestSlots:
+    """A child is rendered only when its own permissions allow the request."""
+
+    ALLOWED = f"parent-content{CONTENT}middle-content{CONTENT}"
+    DENIED = "parent-contentmiddle-content"
+
+    @pytest.mark.parametrize("user", [None, "member"])
+    def test_http_denied(self, http_client, user):
+        response = http_client.post("/components/parent", json={}, headers=as_user(user))
+        assert response.status_code == 200
+        assert "parent-content" in response.text
+        assert CONTENT not in response.text
+
+    def test_http_allowed(self, http_client):
+        response = http_client.post("/components/parent", json={}, headers=as_user("staff"))
+        assert self.ALLOWED in response.text
+
+    @pytest.mark.parametrize("make_client", [fastapi_client, litestar_client])
+    def test_stream(self, make_client):
+        url = "/components/parent/stream"
+        assert CONTENT not in make_client().post(url, json={}).text
+        allowed = make_client().post(url, json={}, headers=as_user("staff"))
+        assert self.ALLOWED in allowed.text
+
+    @pytest.mark.parametrize("make_view", [lambda: component_view, ComponentView.as_view])
+    def test_django_views(self, make_view):
+        for user, html in ((MEMBER, self.DENIED), (STAFF, self.ALLOWED)):
+            request = RequestFactory().post("/", data="{}", content_type="application/json")
+            request.user = user
+            result = json.loads(make_view()(request, name="parent").content)
+            assert result["html"] == html
+            assert result["slots"]["direct"] == (CONTENT if user is STAFF else "")
+
+    def test_render_tags_and_page_view(self):
+        for user, html in ((MEMBER, self.DENIED), (STAFF, self.ALLOWED)):
+            request = RequestFactory().get("/")
+            request.user = user
+            assert live_component({"request": request}, "parent") == html
+            assert cotton_component({"request": request}, "parent") == html
+            assert htmx_component({"request": request}, "parent")["html"] == html
+            view = ComponentPageView()
+            view.components = {"parent": {}}
+            view.setup(request)
+            assert view.get_context_data()["components"]["parent"]["html"] == html
+
+    def test_without_a_request_the_child_is_denied(self):
+        assert Parent().dispatch()["html"] == self.DENIED
+
+    async def test_broadcast_skips_subscribers_who_may_not_see_a_rendered_child(self):
+        manager = ComponentWebSocketManager()
+        staff, member = FakeConnection(STAFF), FakeConnection(MEMBER)
+        for connection, connection_id in ((staff, "staff"), (member, "member")):
+            await manager.connect(connection, connection_id)
+            manager.subscribe(connection_id, "c1", "parent")
+
+        await manager.handle_message(staff, "staff", component_event("parent", broadcast=True))
+        assert [m["html"] for m in staff.sent] == [self.ALLOWED] * 2
+        assert member.sent == []
+
+        staff.sent.clear()
+        await manager.handle_message(member, "member", component_event("parent", broadcast=True))
+        assert [m["html"] for m in staff.sent] == [self.DENIED]
+        assert [m["html"] for m in member.sent] == [self.DENIED] * 2
+
+    def test_result_with_a_protected_child_is_not_cached(self):
+        class SharedView(CacheMixin, ComponentView):
+            def get_cache_identity(self, request):
+                return None
+
+        cache.clear()
+        for user, html in ((STAFF, self.ALLOWED), (MEMBER, self.DENIED), (STAFF, self.ALLOWED)):
+            request = RequestFactory().post("/", data="{}", content_type="application/json")
+            request.user = user
+            result = json.loads(SharedView.as_view()(request, name="parent").content)
+            assert result["html"] == html
+
+
+def test_component_js_names_the_component():
+    assert 'component: "public"' in component_js("c1", "public")
+    assert "component: null" in component_js("c1")

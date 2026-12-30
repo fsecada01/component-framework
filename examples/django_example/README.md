@@ -208,7 +208,8 @@ from component_framework.adapters.django_websocket import broadcast_component_up
 await broadcast_component_update(
     component_id="my-component-id",
     html=rendered_html,
-    state={"count": 1}
+    state={"count": 1},
+    component_cls=MyComponent,
 )
 ```
 

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from typing import Any
 
 from .component import Component, StateSerializer
@@ -57,6 +58,8 @@ class ComponentWebSocketManager:
     def __init__(self):
         self.connections: dict[str, list[WebSocketConnection]] = {}
         self.component_subscribers: dict[str, set[str]] = {}
+        # (component_id, component name) -> connections that named the component
+        self.named_subscribers: dict[tuple[str, str], set[str]] = {}
 
     async def connect(self, connection: WebSocketConnection, connection_id: str):
         """Register new WebSocket connection."""
@@ -71,22 +74,38 @@ class ComponentWebSocketManager:
             del self.connections[connection_id]
 
         # Clean up subscriptions
-        for component_id, subscribers in self.component_subscribers.items():
+        for subscribers in (
+            *self.component_subscribers.values(),
+            *self.named_subscribers.values(),
+        ):
             subscribers.discard(connection_id)
 
         logger.info(f"WebSocket disconnected: {connection_id}")
 
-    def subscribe(self, connection_id: str, component_id: str):
-        """Subscribe connection to component updates."""
+    def subscribe(self, connection_id: str, component_id: str, component_name: str | None = None):
+        """
+        Subscribe connection to component updates.
+
+        A client's ``broadcast`` request reaches only subscribers that gave the
+        registered name of the component it was sent for. Updates pushed by the
+        server do not need the name.
+        """
         if component_id not in self.component_subscribers:
             self.component_subscribers[component_id] = set()
         self.component_subscribers[component_id].add(connection_id)
+        if component_name:
+            self.named_subscribers.setdefault((component_id, component_name), set()).add(
+                connection_id
+            )
         logger.debug(f"Subscribed {connection_id} to component {component_id}")
 
     def unsubscribe(self, connection_id: str, component_id: str):
         """Unsubscribe connection from component updates."""
         if component_id in self.component_subscribers:
             self.component_subscribers[component_id].discard(connection_id)
+        for (subscribed_id, _), subscribers in self.named_subscribers.items():
+            if subscribed_id == component_id:
+                subscribers.discard(connection_id)
 
     async def handle_message(
         self, connection: WebSocketConnection, connection_id: str, message: dict
@@ -111,7 +130,7 @@ class ComponentWebSocketManager:
         elif msg_type == "subscribe":
             component_id = message.get("component_id")
             if component_id:
-                self.subscribe(connection_id, component_id)
+                self.subscribe(connection_id, component_id, message.get("component"))
                 await connection.send({"type": "subscribed", "component_id": component_id})
         elif msg_type == "unsubscribe":
             component_id = message.get("component_id")
@@ -154,6 +173,7 @@ class ComponentWebSocketManager:
             # Create and dispatch component (async to support async on_* handlers)
             params = {"component_id": component_id}
             component = component_cls(**params)
+            component.permission_request = connection.request
             result = await component.async_dispatch(event=event, payload=payload, state=state)
 
             # Serialize state
@@ -164,68 +184,93 @@ class ComponentWebSocketManager:
 
             # Broadcast to subscribers (optional)
             if message.get("broadcast", False) and component_id:
-                await self.broadcast_update(component_id, result, component_cls)
+                # The client chose component_id, so deliver only to subscribers
+                # that expect this component, and may see everything rendered.
+                subscribers = self.named_subscribers.get((component_id, component_name), ())
+                rendered = [cls for cls, shown in component._slot_permissions.items() if shown]
+                await self._deliver(subscribers, result, [component_cls, *rendered])
 
         except Exception as e:
             logger.exception("Error handling component event")
             await connection.send({"type": "error", "error": str(e)})
 
     async def broadcast_update(
-        self,
-        component_id: str,
-        update: dict,
-        component_cls: type[Component] | None = None,
+        self, component_id: str, update: dict, component_cls: type[Component]
     ):
         """
-        Broadcast component update to all subscribers.
+        Broadcast a component update to the subscribers allowed to see it.
 
         Args:
             component_id: Component to broadcast update for
             update: Update data (html, state, etc.)
-            component_cls: The component the update was rendered from. When
-                given, only connections its ``permission_classes`` allow
-                receive the update. Without it, every subscriber does.
+            component_cls: The component the update was rendered from. Only
+                connections its ``permission_classes`` allow receive it.
+
+        Raises:
+            TypeError: If *component_cls* is not a component class.
         """
-        if component_id not in self.component_subscribers:
-            return
+        if not (isinstance(component_cls, type) and issubclass(component_cls, Component)):
+            raise TypeError(
+                "component_cls must be the Component class the update belongs to. "
+                "Use push_public_update() for an update anyone may receive."
+            )
+        subscribers = self.component_subscribers.get(component_id, ())
+        await self._deliver(subscribers, update, [component_cls])
 
-        subscribers = self.component_subscribers[component_id]
+    async def push_update(
+        self, component_id: str, html: str, state: dict, component_cls: type[Component]
+    ):
+        """
+        Push a server-initiated update to the subscribers allowed to see it.
+
+        Useful for external events (model updates, background jobs, etc.)
+
+        *component_cls* is the component the update was rendered from. See
+        :meth:`broadcast_update`.
+        """
+        await self.broadcast_update(
+            component_id, self._pushed_update(component_id, html, state), component_cls
+        )
+
+    async def push_public_update(self, component_id: str, html: str, state: dict):
+        """
+        Push an update to **every** subscriber, with no permission check.
+
+        Any client can subscribe to any component id, so use this only for
+        content that anyone may see.
+        """
+        subscribers = self.component_subscribers.get(component_id, ())
+        await self._deliver(subscribers, self._pushed_update(component_id, html, state), [])
+
+    @staticmethod
+    def _pushed_update(component_id: str, html: str, state: dict) -> dict:
+        return {
+            "component_id": component_id,
+            "html": html,
+            "state": StateSerializer.serialize(state),
+        }
+
+    async def _deliver(
+        self,
+        subscribers: Iterable[str],
+        update: dict,
+        component_classes: list[type[Component]],
+    ) -> None:
+        """Send *update* to the subscribers allowed to access every one of the classes."""
         message = {"type": "component_update", **update}
-
-        # Send to all subscribers
         tasks = []
         # Snapshots: permission checks may await while clients come and go.
         for connection_id in tuple(subscribers):
             for conn in tuple(self.connections.get(connection_id, ())):
-                if component_cls is None or await conn.has_permission(component_cls):
+                for component_cls in component_classes:
+                    if not await conn.has_permission(component_cls):
+                        break
+                else:
                     tasks.append(conn.send(message))
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-            logger.debug(f"Broadcasted update for {component_id} to {len(tasks)} connections")
-
-    async def push_update(
-        self,
-        component_id: str,
-        html: str,
-        state: dict,
-        component_cls: type[Component] | None = None,
-    ):
-        """
-        Push server-initiated update to component subscribers.
-
-        Useful for external events (model updates, background jobs, etc.)
-
-        Pass *component_cls* for a component that declares
-        ``permission_classes``, so that only permitted subscribers receive it.
-        """
-        serialized_state = StateSerializer.serialize(state)
-        update = {
-            "component_id": component_id,
-            "html": html,
-            "state": serialized_state,
-        }
-        await self.broadcast_update(component_id, update, component_cls)
+            logger.debug(f"Sent component update to {len(tasks)} connections")
 
 
 # Global manager instance

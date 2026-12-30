@@ -156,7 +156,8 @@ create_websocket_route(app)  # Adds /ws endpoint
 
 - `ComponentConsumer` - Channels WebSocket consumer
 - `DjangoWebSocketConnection` - Connection wrapper
-- `broadcast_component_update()` - Helper for broadcasting
+- `broadcast_component_update()` - Broadcast to the subscribers a component's permissions allow
+- `broadcast_public_component_update()` - Broadcast to every subscriber
 
 ```python
 # routing.py
@@ -175,7 +176,8 @@ application = ProtocolTypeRouter({
 await broadcast_component_update(
     component_id="counter-123",
     html=rendered_html,
-    state={"count": 42}
+    state={"count": 42},
+    component_cls=Counter,  # only subscribers its permissions allow
 )
 ```
 
@@ -201,7 +203,7 @@ await broadcast_component_update(
 
 **3. `{% component_js %}`**
 ```django
-{% component_js component.id %}  {# Adds WebSocket JS #}
+{% component_js component.id "counter" %}  {# Adds WebSocket JS #}
 ```
 
 **4. `{% component_attrs %}`**
@@ -399,7 +401,8 @@ async def order_updated(sender, instance, **kwargs):
     await broadcast_component_update(
         component_id=f"order-{instance.pk}",
         html=result["html"],
-        state=result["state"]
+        state=result["state"],
+        component_cls=OrderEditor,
     )
 ```
 

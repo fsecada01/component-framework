@@ -195,14 +195,14 @@ class TestDjangoModelPermission:
         request = type("R", (), {"user": user})()
         assert perm.has_permission(request, MyComponent) is False
 
-    def test_grants_when_permission_required_empty(self):
+    def test_denies_when_permission_required_empty(self):
         class MyComponent(Component):
             template_name = "t.html"
 
         perm = DjangoModelPermission()
         user = _make_user(authenticated=True)
         request = type("R", (), {"user": user})()
-        assert perm.has_permission(request, MyComponent) is True
+        assert perm.has_permission(request, MyComponent) is False
 
     def test_list_of_perms_all_required(self):
         class MyComponent(Component):

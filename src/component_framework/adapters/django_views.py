@@ -96,6 +96,7 @@ def component_view(request: HttpRequest, name: str) -> JsonResponse:
 
         # Create and dispatch component
         component = component_cls(**params)
+        component.permission_request = request
         result = component.dispatch(event=event, payload=payload, state=state)
 
         # Serialize state for response
@@ -211,6 +212,7 @@ class ComponentView(View):
 
             # Create and dispatch component
             component = self.create_component(component_cls, params)
+            component.permission_request = request
             result = self.run_component(name, component, params, event, payload, state)
 
             # Post-process result
@@ -459,6 +461,7 @@ class ComponentPageView(TemplateView):
 
                 # Render component
                 component = component_cls(**params)
+                component.permission_request = self.request
                 result = component.dispatch()
                 context["components"][component_name] = result
 
@@ -477,11 +480,11 @@ class ComponentPageView(TemplateView):
 
 
 class _CacheKeyEncoder(DjangoJSONEncoder):
-    """Encode params for a cache key; raise TypeError for a value with no stable identity."""
+    """Encode params for a cache key; raise if a value has no stable identity."""
 
     def default(self, o):
         if isinstance(o, Model):
-            if o.pk is None:
+            if o.pk is None or o._state.adding:
                 raise TypeError("Unsaved model instances cannot be part of a cache key")
             return [o._meta.label_lower, str(o.pk)]
         if getattr(o, "is_anonymous", False) is True:
@@ -508,6 +511,8 @@ class CacheMixin:
       permission denials must always go through the full request cycle.
     - **Params without a stable identity** (arbitrary objects, unsaved model
       instances) cannot be turned into a key, so the request is not cached.
+    - **Slot children with ``permission_classes``** are checked on every
+      request, so a component that has any is not cached.
 
     Attributes:
         cache_timeout: Cache TTL in seconds. Defaults to 60.
@@ -557,8 +562,8 @@ class CacheMixin:
         """
         Return the identity a cached result belongs to, or None for a shared one.
 
-        Defaults to the authenticated user's primary key. Anonymous requests
-        share entries. Override to return None only when the output is the same
+        Defaults to the authenticated user's type and primary key. Anonymous
+        requests share entries. Override to return None only when the output is the same
         for every user allowed to see the component.
         """
         user = getattr(request, "user", None)
@@ -569,7 +574,11 @@ class CacheMixin:
             pk = getattr(user, "id", None)
         if pk is None:
             raise TypeError("Authenticated user has no primary key to cache under")
-        return str(pk)
+        if isinstance(user, Model):
+            label = user._meta.label_lower
+        else:
+            label = f"{type(user).__module__}.{type(user).__qualname__}"
+        return f"{label}:{pk}"
 
     def run_component(
         self,
@@ -597,7 +606,7 @@ class CacheMixin:
         try:
             cache_key = self.get_cache_key(name, params, state)
             identity = self.get_cache_identity(self.request)  # type: ignore[unresolved-attribute]  # set by View.setup()
-        except TypeError as e:
+        except (TypeError, ValueError) as e:
             logger.warning("Not caching component '%s': %s", name, e)
             return run()
         if identity is not None:
@@ -611,5 +620,8 @@ class CacheMixin:
             return cached
 
         result = run()
+        # Slot children have their own permissions, which a cache hit would skip.
+        if component._slot_permissions:
+            return result
         cache.set(cache_key, json.loads(json.dumps(result, default=str)), self.cache_timeout)
         return result

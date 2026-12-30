@@ -145,6 +145,7 @@ def component_view(name: str):
 
     try:
         component = component_cls(**params)
+        component.permission_request = request
         result = component.dispatch(event=event, payload=payload, state=state)
         result["state"] = StateSerializer.serialize(result["state"])
         # htmx swaps the response body into the page, so it needs HTML, not JSON

@@ -121,6 +121,7 @@ async def component_endpoint(name: str, request: Request) -> Response:
         params, event, payload, state = _extract_params(data)
 
         component = component_cls(**params)
+        component.permission_request = request
         result = await component.async_dispatch(event=event, payload=payload, state=state)
 
         result["state"] = StateSerializer.serialize(result["state"])
@@ -165,6 +166,7 @@ async def stream_component_endpoint(name: str, request: Request) -> Stream:
     params, event, payload, state = _extract_params(data)
 
     component = component_cls(**params)
+    component.permission_request = request
     want_html = _wants_html_response(request)
 
     async def event_generator():

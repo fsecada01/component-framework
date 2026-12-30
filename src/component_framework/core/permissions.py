@@ -70,12 +70,18 @@ class DjangoModelPermission(BasePermission):
         class MyComponent(Component):
             permission_classes = [DjangoModelPermission]
             permission_required = "myapp.change_mymodel"
+
+    Access is denied when `permission_required` is missing or empty.
     """
 
     def has_permission(self, request: Any, component_cls: type) -> bool:
         permission = getattr(component_cls, "permission_required", "")
         if not permission:
-            return True
+            logger.error(
+                "Denying access to %s: DjangoModelPermission needs permission_required",
+                component_cls.__name__,
+            )
+            return False
         user = getattr(request, "user", None)
         if not user:
             return False
@@ -95,7 +101,7 @@ def has_component_permission(request: Any, component_cls: type) -> bool:
 
     It fails closed: access is denied, and the reason logged, when a permission
     class cannot be instantiated, raises (for example because the host app set
-    no user on the request), or returns an awaitable.
+    no user on the request), or returns anything other than ``True``.
 
     Args:
         request: The object permission classes read the caller from. Built-in
@@ -113,15 +119,16 @@ def has_component_permission(request: Any, component_cls: type) -> bool:
                 exc_info=True,
             )
             return False
-        if inspect.isawaitable(allowed):
-            if inspect.iscoroutine(allowed):
-                allowed.close()
-            logger.error(
-                "Denying access to %s: %r.has_permission must be synchronous",
-                component_cls.__name__,
-                perm_class,
-            )
-            return False
-        if not allowed:
+        if inspect.iscoroutine(allowed):
+            allowed.close()
+        if allowed is not True:
+            if allowed:
+                logger.error(
+                    "Denying access to %s: %r.has_permission must be synchronous and "
+                    "return a bool, got %s",
+                    component_cls.__name__,
+                    perm_class,
+                    type(allowed).__name__,
+                )
             return False
     return True
