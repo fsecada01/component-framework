@@ -402,7 +402,7 @@ async def order_updated(sender, instance, **kwargs):
         component_id=f"order-{instance.pk}",
         html=result["html"],
         state=result["state"],
-        component_cls=OrderEditor,
+        component_cls=component,  # the rendered instance also covers its slot children
     )
 ```
 

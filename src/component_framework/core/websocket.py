@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from .component import Component, StateSerializer
@@ -11,6 +11,25 @@ from .permissions import has_component_permission
 from .registry import registry
 
 logger = logging.getLogger(__name__)
+
+UpdateSource = Component | type[Component] | Sequence[type[Component]]
+"""What an update was rendered from: the rendered component, its class, or a list of classes."""
+
+
+def _source_classes(source: UpdateSource) -> list[type[Component]]:
+    """Return every component class a subscriber must be allowed to access."""
+    if isinstance(source, Component):
+        rendered = [cls for cls, shown in source._slot_permissions.items() if shown]
+        return [type(source), *rendered]
+    given = source if isinstance(source, (list, tuple)) else [source]
+    classes = [c for c in given if isinstance(c, type) and issubclass(c, Component)]
+    if not classes or len(classes) != len(given):
+        raise TypeError(
+            "component_cls must be the component the update was rendered from: the "
+            "instance, its class, or a list of classes. "
+            "Use push_public_update() for an update anyone may receive."
+        )
+    return classes
 
 
 class WebSocketConnection(ABC):
@@ -187,16 +206,13 @@ class ComponentWebSocketManager:
                 # The client chose component_id, so deliver only to subscribers
                 # that expect this component, and may see everything rendered.
                 subscribers = self.named_subscribers.get((component_id, component_name), ())
-                rendered = [cls for cls, shown in component._slot_permissions.items() if shown]
-                await self._deliver(subscribers, result, [component_cls, *rendered])
+                await self._deliver(subscribers, result, _source_classes(component))
 
         except Exception as e:
             logger.exception("Error handling component event")
             await connection.send({"type": "error", "error": str(e)})
 
-    async def broadcast_update(
-        self, component_id: str, update: dict, component_cls: type[Component]
-    ):
+    async def broadcast_update(self, component_id: str, update: dict, component_cls: UpdateSource):
         """
         Broadcast a component update to the subscribers allowed to see it.
 
@@ -204,29 +220,28 @@ class ComponentWebSocketManager:
             component_id: Component to broadcast update for
             update: Update data (html, state, etc.)
             component_cls: The component the update was rendered from. Only
-                connections its ``permission_classes`` allow receive it.
+                connections its ``permission_classes`` allow receive it. When
+                it has slot children, pass the rendered instance, or a list of
+                its class and the children's classes, so that the children's
+                permissions are checked too. A class alone covers only itself.
 
         Raises:
-            TypeError: If *component_cls* is not a component class.
+            TypeError: If *component_cls* is none of these.
         """
-        if not (isinstance(component_cls, type) and issubclass(component_cls, Component)):
-            raise TypeError(
-                "component_cls must be the Component class the update belongs to. "
-                "Use push_public_update() for an update anyone may receive."
-            )
+        classes = _source_classes(component_cls)
         subscribers = self.component_subscribers.get(component_id, ())
-        await self._deliver(subscribers, update, [component_cls])
+        await self._deliver(subscribers, update, classes)
 
     async def push_update(
-        self, component_id: str, html: str, state: dict, component_cls: type[Component]
+        self, component_id: str, html: str, state: dict, component_cls: UpdateSource
     ):
         """
         Push a server-initiated update to the subscribers allowed to see it.
 
         Useful for external events (model updates, background jobs, etc.)
 
-        *component_cls* is the component the update was rendered from. See
-        :meth:`broadcast_update`.
+        *component_cls* is the component the update was rendered from: the
+        instance, its class, or a list of classes. See :meth:`broadcast_update`.
         """
         await self.broadcast_update(
             component_id, self._pushed_update(component_id, html, state), component_cls

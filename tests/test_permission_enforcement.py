@@ -333,7 +333,7 @@ class TestBroadcast:
         assert len(staff.sent) == 1
         assert member.sent == []
 
-    @pytest.mark.parametrize("args", [(), (None,), ("protected",)])
+    @pytest.mark.parametrize("args", [(), (None,), ("protected",), ([],), ([Protected, None],)])
     async def test_push_update_requires_a_component_class(self, subscribed, args):
         manager, staff, member = subscribed
         with pytest.raises(TypeError):
@@ -540,6 +540,33 @@ class TestSlots:
         await manager.handle_message(member, "member", component_event("parent", broadcast=True))
         assert [m["html"] for m in staff.sent] == [self.DENIED]
         assert [m["html"] for m in member.sent] == [self.DENIED] * 2
+
+    @pytest.mark.parametrize("as_list", [False, True])
+    async def test_push_skips_subscribers_who_may_not_see_a_rendered_child(self, as_list):
+        manager = ComponentWebSocketManager()
+        staff, member = FakeConnection(STAFF), FakeConnection(MEMBER)
+        for connection, connection_id in ((staff, "staff"), (member, "member")):
+            await manager.connect(connection, connection_id)
+            manager.subscribe(connection_id, "c1")
+
+        component = Parent()
+        component.permission_request = SimpleNamespace(user=STAFF)
+        html = component.dispatch()["html"]
+        assert html == self.ALLOWED
+        source = [Parent, Protected] if as_list else component
+        await manager.push_update("c1", html, {}, source)
+        await manager.broadcast_update("c1", {"html": html}, source)
+        assert [m["html"] for m in staff.sent] == [html] * 2
+        assert member.sent == []
+
+    async def test_push_of_a_component_with_a_denied_child_reaches_all(self):
+        manager = ComponentWebSocketManager()
+        member = FakeConnection(MEMBER)
+        await manager.connect(member, "member")
+        manager.subscribe("member", "c1")
+        component = Parent()
+        await manager.push_update("c1", component.dispatch()["html"], {}, component)
+        assert [m["html"] for m in member.sent] == [self.DENIED]
 
     def test_result_with_a_protected_child_is_not_cached(self):
         class SharedView(CacheMixin, ComponentView):

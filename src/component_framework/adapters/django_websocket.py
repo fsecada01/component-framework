@@ -13,7 +13,7 @@ except ImportError as e:
     raise _require_extra("channels", "django") from e
 
 from ..core import Component, has_component_permission
-from ..core.websocket import WebSocketConnection, ws_manager
+from ..core.websocket import UpdateSource, WebSocketConnection, ws_manager
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,7 @@ class ComponentConsumer(AsyncWebsocketConsumer):
 
 # Channel layer helpers for broadcasting
 async def broadcast_component_update(
-    component_id: str, html: str, state: dict, component_cls: type[Component]
+    component_id: str, html: str, state: dict, component_cls: UpdateSource
 ):
     """
     Broadcast component update via WebSocket manager.
@@ -140,6 +140,8 @@ async def broadcast_component_update(
         )
 
     Only subscribers that ``component_cls.permission_classes`` allow receive it.
+    When the component has slot children, pass the rendered instance, or a list of
+    its class and the children's classes, so that their permissions are checked too.
     """
     await ws_manager.push_update(component_id, html, state, component_cls)
 

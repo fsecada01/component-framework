@@ -112,7 +112,10 @@ sends the update:
 
 - **From the server:** `push_update()`, `broadcast_update()`, and
   `broadcast_component_update()` require `component_cls`, the component the
-  HTML was rendered from, and skip subscribers it does not allow. For content
+  HTML was rendered from, and skip subscribers it does not allow. If the
+  component has slot children, pass the instance that rendered the HTML, or a
+  list of its class and the children's classes. A class alone does not cover
+  the children. For content
   anyone may see, `push_public_update()` and
   `broadcast_public_component_update()` send to every subscriber.
 - **From another client,** through `"broadcast": true` on an event: only
