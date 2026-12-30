@@ -5,7 +5,7 @@ import logging
 
 try:
     from fastapi import HTTPException, Request
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, Response
     from starlette.responses import StreamingResponse
 except ImportError as e:
     from . import _require_extra
@@ -70,7 +70,12 @@ def _extract_params(data: dict) -> tuple[dict, str | None, dict, dict | None]:
     return params, event, payload, state
 
 
-async def component_endpoint(name: str, request: Request) -> JSONResponse:
+def _wants_html_response(request: Request) -> bool:
+    """Return True when the request carries htmx's ``HX-Request`` header."""
+    return request.headers.get("HX-Request") is not None
+
+
+async def component_endpoint(name: str, request: Request) -> Response:
     """
     Generic component endpoint for FastAPI.
 
@@ -86,6 +91,7 @@ async def component_endpoint(name: str, request: Request) -> JSONResponse:
         "state": "serialized_state",
         "component_id": "component-id"
     }
+    or, for htmx requests (``HX-Request`` header), the rendered HTML alone.
     """
     try:
         component_cls = registry.get(name)
@@ -103,6 +109,9 @@ async def component_endpoint(name: str, request: Request) -> JSONResponse:
         result = await component.async_dispatch(event=event, payload=payload, state=state)
 
         result["state"] = StateSerializer.serialize(result["state"])
+
+        if _wants_html_response(request):
+            return HTMLResponse(content=result["html"])
 
         return JSONResponse(content=result)
 

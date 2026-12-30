@@ -157,3 +157,18 @@ class TestCreateComponentRoutes:
     def test_post_method_only(self, client):
         response = client.get("/components/test_counter")
         assert response.status_code == 405
+
+
+# ---------- htmx content negotiation (HX-Request header) ----------
+
+
+class TestHtmxContentNegotiation:
+    def test_htmx_request_gets_html(self, client):
+        response = client.post("/components/test_counter", json={}, headers={"HX-Request": "true"})
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert response.text.startswith("<div")
+
+    def test_other_requests_get_json(self, client):
+        response = client.post("/components/test_counter", json={})
+        assert response.headers["content-type"].startswith("application/json")

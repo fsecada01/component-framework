@@ -119,6 +119,8 @@ def component_view(name: str):
 
         {"html": "...", "state": "...", "component_id": "...", "slots": {...}}
 
+    or, for htmx requests (``HX-Request`` header), the rendered HTML alone.
+
     Args:
         name: Registered component name from the URL.
 
@@ -145,6 +147,9 @@ def component_view(name: str):
         component = component_cls(**params)
         result = component.dispatch(event=event, payload=payload, state=state)
         result["state"] = StateSerializer.serialize(result["state"])
+        # htmx swaps the response body into the page, so it needs HTML, not JSON
+        if request.headers.get("HX-Request") is not None:
+            return result["html"], 200, {"Content-Type": "text/html; charset=utf-8"}
         return jsonify(result), 200
     except Exception:
         logger.exception(f"Error processing component '{name}'")
