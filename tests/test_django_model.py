@@ -402,3 +402,57 @@ def test_validate_and_save_keeps_the_new_pk():
     component.mount()
     assert component.validate_and_save({"name": "made"}) == (True, {})
     assert component.state["pk"] == Group.objects.get(name="made").pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("key", ["pk", "id"])
+def test_state_without_a_pk_does_not_load_the_record_named_in_params(key):
+    group = Group.objects.create(name="before")
+    component = GroupEditor(**{key: group.pk})
+    with pytest.raises(Exception, match="rename"):
+        component.dispatch(event="rename", payload={"name": "x"}, state={"name": "y"})
+    assert [g.name for g in Group.objects.all()] == ["before"]
+
+
+class CustomPopulate:
+    """Chooses its own state fields, without the pk."""
+
+    def populate_state_from_instance(self):
+        self.state["label"] = self.instance.name
+
+
+@pytest.mark.django_db
+def test_edit_with_a_custom_populate_updates_the_record():
+    editor = type("Editor", (CustomPopulate, GroupEditor), {})
+    group = Group.objects.create(name="before")
+    state = editor(pk=group.pk).dispatch()["state"]
+    assert state == {"label": "before", "pk": group.pk}
+    editor().dispatch(event="rename", payload={"name": "after"}, state=state)
+    assert [g.name for g in Group.objects.all()] == ["after"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("form_cls", [MixinFirstForm, FormFirstForm])
+def test_form_edit_with_a_custom_populate_updates_the_record(form_cls):
+    form = type("Form", (CustomPopulate, form_cls), {})
+    group = Group.objects.create(name="before")
+    state = form(pk=group.pk).dispatch()["state"]
+    payload = {"form_data": {"name": "after"}}
+    form().dispatch(event="submit", payload=payload, state=state)
+    assert [g.name for g in Group.objects.all()] == ["after"]
+
+
+class PrefilledForm(ModelFormComponent):
+    def mount(self):
+        super().mount()
+        self.state["form_data"] = {"name": "suggested"}
+
+
+@pytest.mark.django_db
+def test_form_data_set_by_a_base_mount_is_kept():
+    form = type(
+        "Form",
+        (DjangoModelMixin, PrefilledForm),
+        {"model": Group, "state_fields": ["name"], "template_name": "group.html"},
+    )
+    assert form().dispatch()["state"]["form_data"] == {"name": "suggested"}

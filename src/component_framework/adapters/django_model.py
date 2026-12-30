@@ -156,9 +156,14 @@ class DjangoModelMixin:
         self._call_next("mount")
         self.instance = self.get_instance()
         self.populate_state_from_instance()
-        # ModelFormComponent.mount() has already run when it follows this mixin
+        # Set here too, because an override of the method above may leave it out.
+        # hydrate() takes state without a pk to mean an unsaved record.
+        if self._instance_is_saved():
+            self.state["pk"] = self.instance.pk
+        # ModelFormComponent.mount() has already run when it follows this mixin.
+        # Keep form data that a base class filled in.
         populate_form = getattr(self, "populate_form_from_instance", None)
-        if populate_form is not None:
+        if populate_form is not None and not self.state.get("form_data"):
             populate_form()
 
     def hydrate(self, state: dict):
@@ -168,9 +173,14 @@ class DjangoModelMixin:
         if "pk" in state:
             self.params["pk"] = state["pk"]
             self.instance = self.get_instance()
-        elif self.model and "pk" not in self.locked_fields:
-            # No pk means an unsaved record. A locked pk is missing for another
-            # reason, so save_instance() refuses rather than guess.
+        elif (
+            self.model
+            and "pk" not in self.locked_fields
+            and not (self.params.get("pk") or self.params.get("id"))
+        ):
+            # No pk means an unsaved record. When pk is locked, or params (which
+            # may come from the client) name a record, the state does not match
+            # that, so no instance is set and save_instance() refuses.
             self.instance = self.get_instance()
 
     def _call_next(self, method_name: str, *args) -> None:
@@ -178,6 +188,13 @@ class DjangoModelMixin:
         method = getattr(super(), method_name, None)
         if method is not None:
             method(*args)
+
+    def _instance_is_saved(self) -> bool:
+        """Return True for a stored record. An unsaved one may have a default pk, e.g. uuid4."""
+        if not self.instance or not self.instance.pk:
+            return False
+        model_state = getattr(self.instance, "_state", None)
+        return not (model_state and model_state.adding)
 
     def populate_state_from_instance(self) -> None:
         """
@@ -188,10 +205,8 @@ class DjangoModelMixin:
         if not self.instance:
             return
 
-        # Add PK if instance is saved. An unsaved one may already have a pk, from
-        # a field default such as uuid4.
-        model_state = getattr(self.instance, "_state", None)
-        if self.instance.pk and not (model_state and model_state.adding):
+        # Add PK if instance is saved
+        if self._instance_is_saved():
             self.state["pk"] = self.instance.pk
 
         # Add fields defined in state_fields
