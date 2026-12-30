@@ -15,12 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoints, and all WebSocket handlers. Previously only the Django views
   checked them. The Django render tags and `ComponentPageView` check them too.
 - The check fails closed: a permission class that cannot be instantiated,
-  raises, or is `async` denies access.
+  raises, or returns anything other than `True` denies access.
+- `DjangoModelPermission` denies access when the component has no
+  `permission_required`. It used to allow it.
+- Child components in slots are checked against the request, at every level.
+  A denied child renders as an empty string.
 - `BasePermission` is abstract. Its `has_permission()` used to return `True`.
 - `CacheMixin` uses the cache only after the permission check, and keeps
   entries separate per authenticated user.
-- WebSocket broadcasts of a component event go only to subscribers the
-  component's permissions allow.
+- WebSocket updates go only to subscribers the component's permissions allow.
+  `push_update()`, `broadcast_update()`, and `broadcast_component_update()`
+  require the component class.
+- A client's `broadcast` request reaches only subscribers that named the same
+  component when subscribing.
 
 ### Changed
 
@@ -35,12 +42,21 @@ Check these before upgrading:
   `ComponentPageView` leaves a denied component out of `components`.
 - A permission class that calls `super().has_permission()` on
   `BasePermission` now gets `False`.
-- `push_update()` and `broadcast_component_update()` accept `component_cls`,
-  which limits delivery to permitted subscribers. Without it they still send
-  to every subscriber.
+- **`push_update()`, `broadcast_update()`, and `broadcast_component_update()`
+  have a new required argument, `component_cls`.** Calls without it raise
+  `TypeError`. For content anyone may see, use `push_public_update()` or
+  `broadcast_public_component_update()`.
+- To receive updates broadcast by other clients, a WebSocket client must add
+  `"component": "<name>"` to its `subscribe` message. `{% component_js %}`
+  takes the name as an optional second argument. Updates pushed by the server
+  do not need it.
+- A permission class must return `True` itself, not another truthy value.
+- Code that dispatches components directly must set
+  `component.permission_request` for slot children that need a user.
 - `CacheMixin`: `get_cache_key()` now receives the params from
   `get_component_params()`; `post_process_result()` runs on cache hits as
-  well; params with no stable identity are not cached. Override
+  well; params with no stable identity, and components with a protected slot
+  child, are not cached. Override
   `get_cache_identity()` to share entries between users.
 - Defining a class with `CacheMixin` after the view class, which caches
   nothing, issues a `RuntimeWarning`.
@@ -61,7 +77,11 @@ Check these before upgrading:
   as documented.
 - `ModelFormComponent` works with `DjangoModelMixin` in either base order: the
   form is filled from the instance, and a submit saves it. A new record's `pk`
-  is kept in state, so submitting again updates it.
+  is kept in state, so submitting again updates it. This includes models whose
+  `pk` has a default, such as a UUID.
+- `DjangoModelMixin` components can save a new record after a mount round trip.
+  State without a `pk` now loads a new instance, unless `pk` is a locked field.
+- `DjangoModelMixin.validate_and_save()` keeps a new record's `pk` in state.
 - `before_render()` runs once per streamed frame instead of twice.
 - `docs/CBV_GUIDE.md` showed the `CacheMixin` order that caches nothing.
 
