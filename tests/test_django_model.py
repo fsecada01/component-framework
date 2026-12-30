@@ -6,8 +6,11 @@ import pytest
 
 pytest.importorskip("django", reason="Install: pip install component-framework[django]")
 
-from component_framework.adapters.django_model import DjangoModelMixin
-from component_framework.core import Component, Renderer
+from django.contrib.auth.models import Group
+from pydantic import BaseModel, Field
+
+from component_framework.adapters.django_model import DjangoModelComponent, DjangoModelMixin
+from component_framework.core import Component, ModelFormComponent, Renderer
 
 
 class MockRenderer(Renderer):
@@ -243,3 +246,88 @@ class TestLifecycle:
         comp = SampleModelComponent()
         comp.hydrate({"count": 5})
         assert comp.state["count"] == 5
+
+
+# ---------- Working classes against a real model ----------
+
+
+class GroupEditor(DjangoModelComponent):
+    model = Group
+    state_fields = ["name"]
+    template_name = "group.html"
+
+    def on_rename(self, name: str):
+        self.state["name"] = name
+        self.update_instance_from_state()
+        self.save_instance()
+
+
+class GroupSchema(BaseModel):
+    name: str = Field(min_length=2)
+
+
+class MixinFirstForm(DjangoModelMixin, ModelFormComponent):
+    model = Group
+    schema = GroupSchema
+    state_fields = ["name"]
+    template_name = "group.html"
+
+
+class FormFirstForm(ModelFormComponent, DjangoModelMixin):
+    model = Group
+    schema = GroupSchema
+    state_fields = ["name"]
+    template_name = "group.html"
+
+
+@pytest.mark.django_db
+class TestDjangoModelComponent:
+    def test_loads_and_saves(self):
+        group = Group.objects.create(name="before")
+        mounted = GroupEditor(pk=group.pk).dispatch()
+        assert mounted["state"] == {"pk": group.pk, "name": "before"}
+
+        GroupEditor().dispatch(event="rename", payload={"name": "after"}, state=mounted["state"])
+        group.refresh_from_db()
+        assert group.name == "after"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("form_cls", [MixinFirstForm, FormFirstForm])
+class TestModelFormBaseOrders:
+    def test_mount_fills_form_from_instance(self, form_cls):
+        group = Group.objects.create(name="before")
+        state = form_cls(pk=group.pk).dispatch()["state"]
+        assert state["form_data"] == {"name": "before"}
+        assert state["pk"] == group.pk
+
+    def test_submit_updates_the_instance(self, form_cls):
+        group = Group.objects.create(name="before")
+        state = form_cls(pk=group.pk).dispatch()["state"]
+        payload = {"form_data": {"name": "after"}}
+        result = form_cls().dispatch(event="submit", payload=payload, state=state)
+        group.refresh_from_db()
+        assert group.name == result["state"]["name"] == "after"
+
+    def test_invalid_submit_saves_nothing(self, form_cls):
+        group = Group.objects.create(name="before")
+        state = form_cls(pk=group.pk).dispatch()["state"]
+        payload = {"form_data": {"name": ""}}
+        form_cls().dispatch(event="submit", payload=payload, state=state)
+        group.refresh_from_db()
+        assert group.name == "before"
+
+    def test_new_record_is_created_once(self, form_cls):
+        state = form_cls().dispatch()["state"]
+        for name in ("first", "second"):
+            payload = {"form_data": {"name": name}}
+            state = form_cls().dispatch(event="submit", payload=payload, state=state)["state"]
+        assert [g.name for g in Group.objects.all()] == ["second"]
+
+    def test_locked_pk_is_not_treated_as_a_new_record(self, form_cls):
+        locked = type("Locked", (form_cls,), {"locked_fields": ["pk"]})
+        with pytest.raises(Exception, match="submit"):
+            locked().dispatch(
+                event="submit", payload={"form_data": {"name": "new"}}, state={"name": "x"}
+            )
+        assert not Group.objects.exists()

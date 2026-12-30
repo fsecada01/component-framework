@@ -203,6 +203,14 @@ class Component:
 
     # ---------- Events ----------
 
+    def _prepare_event(self, event: str, payload: dict) -> dict | None:
+        """
+        Hook run before an event handler on every path: sync, async, and streaming.
+
+        Returns the keyword arguments for the handler, or None to skip it.
+        """
+        return payload
+
     def handle_event(self, event: str, payload: dict):
         """
         Route event to a **synchronous** handler method.
@@ -231,7 +239,9 @@ class Component:
             )
 
         try:
-            handler(**payload)
+            kwargs = self._prepare_event(event, payload)
+            if kwargs is not None:
+                handler(**kwargs)
         except TypeError as e:
             raise ComponentError(f"Invalid payload for {event}: {e}") from e
         except Exception as e:
@@ -258,9 +268,11 @@ class Component:
             raise EventNotFoundError(f"No handler for event: {event}")
 
         try:
-            result = handler(**payload)
-            if inspect.isawaitable(result):
-                await result
+            kwargs = self._prepare_event(event, payload)
+            if kwargs is not None:
+                result = handler(**kwargs)
+                if inspect.isawaitable(result):
+                    await result
         except TypeError as e:
             raise ComponentError(f"Invalid payload for {event}: {e}") from e
         except Exception as e:

@@ -74,8 +74,10 @@ class StreamingComponent(Component):
             if inspect.isasyncgenfunction(handler):
                 # Async generator handler — yield intermediate frames
                 try:
-                    async for _ in handler(**(payload or {})):
-                        yield self._render_frame(stream_done=False)
+                    kwargs = self._prepare_event(event, payload or {})
+                    if kwargs is not None:
+                        async for _ in handler(**kwargs):
+                            yield self._render_frame(stream_done=False)
                 except TypeError as e:
                     raise ComponentError(f"Invalid payload for {event}: {e}") from e
                 except ComponentError:
@@ -90,9 +92,11 @@ class StreamingComponent(Component):
             else:
                 # Non-generator handler (sync or async) — single frame
                 try:
-                    result = handler(**(payload or {}))
-                    if inspect.isawaitable(result):
-                        await result
+                    kwargs = self._prepare_event(event, payload or {})
+                    if kwargs is not None:
+                        result = handler(**kwargs)
+                        if inspect.isawaitable(result):
+                            await result
                 except TypeError as e:
                     raise ComponentError(f"Invalid payload for {event}: {e}") from e
                 except ComponentError:
@@ -109,8 +113,7 @@ class StreamingComponent(Component):
 
     def _render_frame(self, *, stream_done: bool) -> dict:
         """Render the component and return a frame dict."""
-        self.before_render()
-        html = self.render()
+        html = self.render()  # calls before_render()
         return {
             "html": html,
             "state": self.dehydrate(),

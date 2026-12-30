@@ -10,6 +10,8 @@ except ImportError as e:
 
     raise _require_extra("django", "django") from e
 
+from ..core import Component
+
 
 class DjangoModelMixin:
     """
@@ -41,9 +43,13 @@ class DjangoModelMixin:
     params: dict
     state: dict[str, Any]
 
+    # Class default, because Component does not call this __init__ when the
+    # mixin is listed after it
+    instance: Any = None
+
     def __init__(self, **params):
         super().__init__(**params)
-        self.instance: Model | None = None
+        self.instance = None
 
     # ---------- Instance Management ----------
 
@@ -102,6 +108,8 @@ class DjangoModelMixin:
         if commit:
             with transaction.atomic():
                 self.instance.save()
+            # A new record gets its pk here; later requests reload by it
+            self.state["pk"] = self.instance.pk
 
         return self.instance
 
@@ -142,17 +150,24 @@ class DjangoModelMixin:
 
     def mount(self):
         """Load instance on mount."""
-        super().mount()  # type: ignore[unresolved-attribute]  # cooperative mixin; Component provides mount()
+        # Loaded first so that ModelFormComponent.mount() can fill the form from it
         self.instance = self.get_instance()
+        self._call_next("mount")
         self.populate_state_from_instance()
 
     def hydrate(self, state: dict):
         """Load instance on hydrate."""
-        super().hydrate(state)  # type: ignore[unresolved-attribute]  # cooperative mixin; Component provides hydrate()
+        self._call_next("hydrate", state)
         # Reload instance if PK in state
         if "pk" in state:
             self.params["pk"] = state["pk"]
             self.instance = self.get_instance()
+
+    def _call_next(self, method_name: str, *args) -> None:
+        """Continue the ``super()`` chain, which ends here if the mixin is listed last."""
+        method = getattr(super(), method_name, None)
+        if method is not None:
+            method(*args)
 
     def populate_state_from_instance(self) -> None:
         """
@@ -186,7 +201,7 @@ class DjangoModelMixin:
                 setattr(self.instance, field_name, self.state[field_name])
 
 
-class DjangoModelComponent(DjangoModelMixin):
+class DjangoModelComponent(DjangoModelMixin, Component):
     """
     Complete model-bound component.
 
