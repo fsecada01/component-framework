@@ -1,10 +1,20 @@
 """Tests for Django renderer implementations."""
 
+import json
+
 import pytest
 
 pytest.importorskip("django", reason="Install: pip install component-framework[django]")
 
+from django.template import Template
+from django.utils.html import escape
+from django.utils.safestring import mark_safe
+
+from component_framework.adapters import django_renderer
 from component_framework.adapters.django_renderer import DjangoCottonRenderer, DjangoRenderer
+from component_framework.adapters.django_views import component_view
+from component_framework.core import Component
+from component_framework.core.registry import ComponentRegistry
 
 # ---------- DjangoRenderer ----------
 
@@ -21,48 +31,92 @@ class TestDjangoRenderer:
 
 # ---------- DjangoCottonRenderer ----------
 
+WIDGET = "<p id='{{ component_id }}'>{{ state.name }} {{ count }}{% if active %} on{% endif %}</p>"
+COTTON_TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "OPTIONS": {
+            "loaders": [
+                (
+                    "django.template.loaders.locmem.Loader",
+                    {
+                        "cotton/widget.html": WIDGET,
+                        "cotton/forms/attrs.html": "<p {{ attrs }}></p>",
+                    },
+                )
+            ],
+            "libraries": {"cotton": "django_cotton.templatetags.cotton"},
+        },
+    }
+]
+# Template syntax and markup that must reach the page as plain text
+TEXT = "{{ secret }}{% now 'Y' %}{# note #}\"><b>"
+
+
+@pytest.fixture
+def cotton(settings):
+    pytest.importorskip("django_cotton")
+    settings.TEMPLATES = COTTON_TEMPLATES
+    return DjangoCottonRenderer()
+
 
 class TestDjangoCottonRenderer:
-    def test_build_attrs_string_value(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"name": "test"})
-        assert 'name="test"' in result
+    def test_renders_the_component_template(self, cotton):
+        context = {"component_id": "c1", "state": {"name": "Ann"}, "count": 3, "active": True}
+        assert cotton.render("widget", context) == "<p id='c1'>Ann 3 on</p>"
+        assert "on" not in cotton.render("widget", {"active": False})
 
-    def test_build_attrs_int_value(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"count": 42})
-        assert 'count="42"' in result
+    def test_dotted_name(self, cotton):
+        assert cotton.render("forms.attrs", {"title": "x"}) == '<p title="x"></p>'
 
-    def test_build_attrs_bool_value(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"active": True})
-        assert 'active="True"' in result
+    @pytest.mark.parametrize("isolate", [False, True])
+    def test_values_are_output_as_escaped_text(self, cotton, settings, isolate):
+        settings.COTTON_ISOLATE_BY_DEFAULT = isolate
+        context = {"component_id": TEXT, "state": {"name": TEXT}, "secret": "SECRET"}
+        html = cotton.render("widget", context)
+        assert html == f"<p id='{escape(TEXT)}'>{escape(TEXT)} </p>"
 
-    def test_build_attrs_complex_value_uses_context_ref(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"items": [1, 2, 3]})
-        assert ':items="items"' in result
+    def test_values_are_escaped_in_the_attribute_string(self, cotton):
+        html = cotton.render("forms.attrs", {"title": TEXT, "secret": "SECRET"})
+        assert f'title="{escape(TEXT)}"' in html
 
-    def test_build_attrs_empty_context(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({})
-        assert result == ""
+    def test_safe_strings_are_not_escaped_again(self, cotton):
+        html = cotton.render("widget", {"component_id": mark_safe("a&amp;b")})
+        assert "id='a&amp;b'" in html
 
-    def test_build_attrs_escapes_html(self):
-        """Verify XSS prevention: HTML special chars are escaped."""
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"name": '<script>alert("xss")</script>'})
-        assert "<script>" not in result
-        assert "&lt;script&gt;" in result
+    def test_no_context_value_is_compiled(self, cotton, monkeypatch):
+        sources = []
 
-    def test_build_attrs_escapes_quotes(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"name": 'value"with"quotes'})
-        assert 'value"with"quotes' not in result
-        assert "&quot;" in result
+        class RecordingTemplate(Template):
+            def __init__(self, template_string, *args, **kwargs):
+                sources.append(str(template_string))
+                super().__init__(template_string, *args, **kwargs)
 
-    def test_build_attrs_multiple_values(self):
-        renderer = DjangoCottonRenderer()
-        result = renderer._build_attrs({"a": "1", "b": "2"})
-        assert 'a="1"' in result
-        assert 'b="2"' in result
+        monkeypatch.setattr(django_renderer, "Template", RecordingTemplate)
+        cotton.render("widget", {"component_id": "value-1", "count": 12345, "state": {}})
+        assert sources
+        assert not any("value-1" in source or "12345" in source for source in sources)
+
+    @pytest.mark.parametrize("name", [TEXT, "a b", "a-b", "", "_a", 1])
+    def test_context_key_that_is_not_a_plain_name_is_left_out(self, cotton, name):
+        html = cotton.render("widget", {name: "x", "component_id": "c1", "secret": "SECRET"})
+        assert html == "<p id='c1'> </p>"
+
+    @pytest.mark.parametrize("name", ["", "widget a=1", "widget />", "{{ secret }}", "a/b"])
+    def test_invalid_template_name_is_refused(self, cotton, name):
+        with pytest.raises(ValueError, match="Cotton component name"):
+            cotton.render(name, {"secret": "SECRET"})
+
+    def test_component_id_from_a_request(self, cotton, rf, monkeypatch):
+        registry = ComponentRegistry()
+
+        @registry.register("widget")
+        class Widget(Component):
+            template_name = "widget"
+            renderer = cotton
+
+        monkeypatch.setattr("component_framework.adapters.django_views.registry", registry)
+        body = json.dumps({"params": {"component_id": TEXT}})
+        response = component_view(rf.post("/", body, content_type="application/json"), "widget")
+        assert response.status_code == 200
+        assert json.loads(response.content)["html"] == f"<p id='{escape(TEXT)}'> </p>"

@@ -1,15 +1,20 @@
 """Django template renderer implementation."""
 
+import re
+
 try:
     from django.template import Context, Template
     from django.template.loader import render_to_string
-    from django.utils.html import escape
+    from django.utils.html import conditional_escape
 except ImportError as e:
     from . import _require_extra
 
     raise _require_extra("django", "django") from e
 
 from ..core import Renderer
+
+_COTTON_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_PROP_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
 
 class DjangoRenderer(Renderer):
@@ -39,36 +44,40 @@ class DjangoRenderer(Renderer):
 
 
 class DjangoCottonRenderer(Renderer):
-    """Renderer using django-cotton components."""
+    """Renderer using django-cotton components (django-cotton 1.0 or later)."""
 
     def render(self, template_name: str, context: dict) -> str:
         """
         Render django-cotton component.
 
+        Only the component name and the context's key names become template
+        source. Values are passed through the template context, so they are
+        never compiled. String values are HTML-escaped unless marked safe,
+        because cotton outputs ``{{ attrs }}`` without autoescaping.
+
         Args:
-            template_name: Cotton component name (e.g., 'counter')
-            context: Component props/context
+            template_name: Cotton component name (e.g., 'counter' or 'forms.input')
+            context: Component props/context. A key that is not a valid template
+                variable name is not passed as a prop.
 
         Returns:
             Rendered HTML string
-        """
-        # Cotton components are referenced with 'c-' prefix
-        # e.g., 'counter' becomes <c-counter ... />
-        # We use Django's template system to render the cotton component
-        cotton_template = f"{{% load cotton %}}<c-{template_name} {self._build_attrs(context)} />"
-        template = Template(cotton_template)
-        return template.render(Context(context))
 
-    def _build_attrs(self, context: dict) -> str:
-        """Build cotton component attributes from context.
-
-        Values are HTML-escaped to prevent XSS when context contains user input.
+        Raises:
+            ValueError: If template_name is not a cotton component name
         """
-        attrs = []
-        for key, value in context.items():
-            if isinstance(value, (str, int, float, bool)):
-                attrs.append(f'{escape(str(key))}="{escape(str(value))}"')
-            else:
-                # For complex objects, pass through context variable reference
-                attrs.append(f':{escape(str(key))}="{escape(str(key))}"')
-        return " ".join(attrs)
+        from django_cotton.cotton_loader import CottonCompiler
+
+        if not _COTTON_NAME.fullmatch(template_name):
+            raise ValueError(f"Invalid Cotton component name: {template_name!r}")
+
+        props = {
+            key: conditional_escape(value) if isinstance(value, str) else value
+            for key, value in context.items()
+            if isinstance(key, str) and _PROP_NAME.fullmatch(key)
+        }
+        attrs = " ".join(f':{key}="{key}"' for key in props)
+        # Cotton compiles <c-...> tags in its template loader, which a template
+        # built from a string does not go through.
+        source = CottonCompiler().process(f"{{% load cotton %}}<c-{template_name} {attrs} />")
+        return Template(source).render(Context(props))
