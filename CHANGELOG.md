@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`DjangoCottonRenderer` no longer puts context values into template
+  source.** Values, including `component_id`, are passed through the template
+  context. All earlier versions are affected; apps that use this renderer
+  should upgrade. `DjangoRenderer` and the Jinja renderers are not affected.
 - **`permission_classes` are now enforced by every adapter.** One shared
   check, `has_component_permission()`, runs before a component is created in
   the FastAPI, Litestar, Flask, and Django endpoints, the streaming
@@ -44,8 +48,10 @@ Check these before upgrading:
   `BasePermission` now gets `False`.
 - **`push_update()`, `broadcast_update()`, and `broadcast_component_update()`
   have a new required argument, `component_cls`.** Calls without it raise
-  `TypeError`. For content anyone may see, use `push_public_update()` or
-  `broadcast_public_component_update()`.
+  `TypeError`. It takes a component class, a list of classes, or the rendered
+  instance. For a component with slot children, use the instance or a list, so
+  that the children's permissions are checked too. For content anyone may see,
+  use `push_public_update()` or `broadcast_public_component_update()`.
 - To receive updates broadcast by other clients, a WebSocket client must add
   `"component": "<name>"` to its `subscribe` message. `{% component_js %}`
   takes the name as an optional second argument. Updates pushed by the server
@@ -71,6 +77,10 @@ Check these before upgrading:
 
 ### Fixed
 
+- `DjangoCottonRenderer` renders the component instead of returning the
+  `<c-...>` tag. It needs django-cotton 1.0 or later, raises `ValueError` for
+  an invalid component name, and does not pass context keys that are not valid
+  template variable names.
 - `FormComponent` validates submits on the async and streaming paths, not only
   the synchronous one, and `async def on_submit()` is awaited.
 - `DjangoModelComponent` is a `Component`, so it can be created and dispatched
@@ -80,7 +90,10 @@ Check these before upgrading:
   is kept in state, so submitting again updates it. This includes models whose
   `pk` has a default, such as a UUID.
 - `DjangoModelMixin` components can save a new record after a mount round trip.
-  State without a `pk` now loads a new instance, unless `pk` is a locked field.
+  State without a `pk` now loads a new instance, unless `pk` is a locked field
+  or `params` name a record. `mount()` always puts a stored record's `pk` in
+  state, also when `populate_state_from_instance()` is overridden. List `pk` in
+  `locked_fields` to keep it from the client.
 - `DjangoModelMixin.validate_and_save()` keeps a new record's `pk` in state.
 - `before_render()` runs once per streamed frame instead of twice.
 - `docs/CBV_GUIDE.md` showed the `CacheMixin` order that caches nothing.
