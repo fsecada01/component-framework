@@ -5,14 +5,14 @@ import logging
 
 try:
     from fastapi import HTTPException, Request
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, Response
     from starlette.responses import StreamingResponse
 except ImportError as e:
     from . import _require_extra
 
     raise _require_extra("fastapi", "fastapi") from e
 
-from ..core import StateSerializer, registry
+from ..core import StateSerializer, has_component_permission, registry
 from ..core.streaming import StreamingComponent, format_sse_frame
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,12 @@ def _extract_params(data: dict) -> tuple[dict, str | None, dict, dict | None]:
     return params, event, payload, state
 
 
-async def component_endpoint(name: str, request: Request) -> JSONResponse:
+def _wants_html_response(request: Request) -> bool:
+    """Return True when the request carries htmx's ``HX-Request`` header."""
+    return request.headers.get("HX-Request") is not None
+
+
+async def component_endpoint(name: str, request: Request) -> Response:
     """
     Generic component endpoint for FastAPI.
 
@@ -86,19 +91,28 @@ async def component_endpoint(name: str, request: Request) -> JSONResponse:
         "state": "serialized_state",
         "component_id": "component-id"
     }
+    or, for htmx requests (``HX-Request`` header), the rendered HTML alone.
     """
     try:
         component_cls = registry.get(name)
         if not component_cls:
             raise HTTPException(status_code=404, detail=f"Component '{name}' not found")
 
+        # Check component-level permissions
+        if not has_component_permission(request, component_cls):
+            raise HTTPException(status_code=403, detail="Permission denied")
+
         data = await _parse_request_data(request)
         params, event, payload, state = _extract_params(data)
 
         component = component_cls(**params)
+        component.permission_request = request
         result = await component.async_dispatch(event=event, payload=payload, state=state)
 
         result["state"] = StateSerializer.serialize(result["state"])
+
+        if _wants_html_response(request):
+            return HTMLResponse(content=result["html"])
 
         return JSONResponse(content=result)
 
@@ -123,6 +137,10 @@ async def stream_component_endpoint(name: str, request: Request) -> StreamingRes
         if not component_cls:
             raise HTTPException(status_code=404, detail=f"Component '{name}' not found")
 
+        # Check component-level permissions
+        if not has_component_permission(request, component_cls):
+            raise HTTPException(status_code=403, detail="Permission denied")
+
         if not issubclass(component_cls, StreamingComponent):
             raise HTTPException(
                 status_code=400,
@@ -133,6 +151,7 @@ async def stream_component_endpoint(name: str, request: Request) -> StreamingRes
         params, event, payload, state = _extract_params(data)
 
         component = component_cls(**params)
+        component.permission_request = request
 
         async def event_generator():
             async for frame in component.async_stream_dispatch(

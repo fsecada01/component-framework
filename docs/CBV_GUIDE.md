@@ -307,9 +307,14 @@ class CachedView(CacheMixin, ComponentView):
     cache_timeout = 300  # 5 minutes
 
     def get_cache_key(self, name, params, state):
-        user_id = self.request.user.id
-        return f"component:{name}:{user_id}:{params.get('pk')}"
+        return f"component:{name}:{params.get('pk')}"
 ```
+
+List `CacheMixin` before the view class; in the other order nothing is cached
+and a `RuntimeWarning` is issued. Component permissions are checked before the
+cache is used, and entries are separate per authenticated user. `params`
+includes the values from `get_component_params()`. Anything else the output
+depends on, such as a tenant, must be in the params or the key.
 
 ### RateLimitMixin
 
@@ -421,7 +426,7 @@ class AuditedView(ComponentView):
 ### E-commerce Admin
 
 ```python
-class ProductAdminView(PermissionComponentView, CacheMixin):
+class ProductAdminView(CacheMixin, PermissionComponentView):
     permission_required = 'shop.change_product'
     cache_timeout = 60
 

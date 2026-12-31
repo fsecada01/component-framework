@@ -125,6 +125,18 @@ class TestComponentJs:
         # The value is embedded as a JSON-encoded string
         assert "const componentId = " in result_str
 
+    @pytest.mark.parametrize("position", ["component_id", "name"])
+    def test_values_contain_no_markup_and_keep_their_meaning(self, position):
+        value = "a</script><!-- & \u2028\u2029 b"
+        args = {"component_id": "c1", "name": "counter", position: value}
+        result = str(component_js(**args))
+        assert result.count("</script>") == 1
+        assert "<!--" not in result
+        prefix = {"component_id": "const componentId = ", "name": "component: "}[position]
+        literal = result.split(prefix, 1)[1].split("\n", 1)[0].rstrip(";,")
+        assert not set(literal) & set("<>&\u2028\u2029")
+        assert json.loads(literal) == value
+
     def test_includes_subscribe_logic(self):
         result = component_js("my-comp")
         assert "subscribe" in str(result)

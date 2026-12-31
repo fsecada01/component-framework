@@ -1,17 +1,26 @@
 """Comprehensive integration tests for CacheMixin."""
 
 import json
+from datetime import UTC, time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 pytest.importorskip("django", reason="Install: pip install component-framework[django]")
 
+from django.contrib.auth.models import AnonymousUser, User
 from django.core.cache import cache
 from django.test import RequestFactory
 
-from component_framework.adapters.django_views import CacheMixin, ComponentView
+from component_framework.adapters.django_views import (
+    AuthenticatedComponentView,
+    CacheMixin,
+    ComponentView,
+    PermissionComponentView,
+)
 from component_framework.core import Component, Renderer
+from component_framework.core.permissions import IsStaff
 from component_framework.core.registry import ComponentRegistry
 
 # ---------------------------------------------------------------------------
@@ -410,3 +419,185 @@ class TestMROComposition:
         assert resp_ev.status_code == 200
         state_after = json.loads(json.loads(resp_ev.content)["state"])
         assert state_after["count"] == 15
+
+
+# ---------------------------------------------------------------------------
+# 8. Access control
+# ---------------------------------------------------------------------------
+
+
+def _user(pk, *, is_staff=False):
+    return SimpleNamespace(pk=pk, is_authenticated=True, is_anonymous=False, is_staff=is_staff)
+
+
+class TestCacheAccessControl:
+    """Cached results are used only for requests allowed to see them."""
+
+    @pytest.fixture
+    def post(self, rf):
+        def _post(view_cls, user=None, params=None):
+            request = _mount_request(rf, params)
+            if user is not None:
+                request.user = user
+            return view_cls.as_view()(request, name="page")
+
+        return _post
+
+    @pytest.fixture
+    def page(self, fresh_registry):
+        @fresh_registry.register("page")
+        class Page(Component):
+            template_name = "page.html"
+            mounts = 0
+
+            def mount(self):
+                super().mount()
+                type(self).mounts += 1
+                self.state["owner"] = self.params.get("owner")
+
+        return Page
+
+    def test_permission_checked_on_cache_hit(self, post, page):
+        page.permission_classes = [IsStaff]
+
+        class SharedView(CachedView):
+            def get_cache_identity(self, request):
+                return None
+
+        assert post(SharedView, _user(1, is_staff=True)).status_code == 200
+        assert post(SharedView, _user(2)).status_code == 403
+        assert post(SharedView, AnonymousUser()).status_code == 403
+        assert post(SharedView, _user(3, is_staff=True)).status_code == 200
+        assert page.mounts == 1
+
+    @pytest.mark.parametrize("custom_key", [False, True])
+    def test_entries_are_separate_per_user(self, post, page, custom_key):
+        class OwnerView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"owner": request.user.pk}
+
+            if custom_key:
+
+                def get_cache_key(self, name, params, state):
+                    return f"component:{name}"
+
+        for pk in (1, 2, 1, 2):
+            state = json.loads(json.loads(post(OwnerView, _user(pk)).content)["state"])
+            assert state["owner"] == pk
+        assert page.mounts == 2
+
+    def test_anonymous_and_user_entries_are_separate(self, post, page):
+        post(CachedView, _user(1))
+        post(CachedView, AnonymousUser())
+        post(CachedView, AnonymousUser())
+        assert page.mounts == 2
+
+    def test_component_params_are_part_of_the_key(self, post, page):
+        class TenantView(CachedView):
+            tenant = "a"
+
+            def get_component_params(self, request, **kwargs):
+                return {"owner": self.tenant}
+
+        class OtherTenantView(TenantView):
+            tenant = "b"
+
+        for view in (TenantView, OtherTenantView):
+            state = json.loads(json.loads(post(view).content)["state"])
+            assert state["owner"] == view.tenant
+
+    def test_authenticated_view_is_cached(self, rf, fresh_registry):
+        """Its params hold the user object, which is keyed by primary key."""
+        mounts = []
+
+        @fresh_registry.register("page")
+        class Page(Component):
+            template_name = "page.html"
+
+            def mount(self):
+                super().mount()
+                mounts.append(self.params["user_id"])
+
+        class AccountView(CacheMixin, AuthenticatedComponentView):
+            pass
+
+        for pk in (1, 2, 1):
+            request = _mount_request(rf)
+            request.user = User(pk=pk, username="same")
+            request.user._state.adding = False
+            assert AccountView.as_view()(request, name="page").status_code == 200
+        assert mounts == [1, 2]
+
+    def test_params_without_stable_identity_are_not_cached(self, post, page):
+        class ObjectView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"service": object()}
+
+        assert post(ObjectView).status_code == 200
+        assert post(ObjectView).status_code == 200
+        assert page.mounts == 2
+
+    def test_aware_time_param_is_not_cached(self, post, page):
+        class TimeView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"at": time(9, 30, tzinfo=UTC)}
+
+        assert post(TimeView).status_code == 200
+        assert post(TimeView).status_code == 200
+        assert page.mounts == 2
+
+    def test_unsaved_instance_with_a_default_pk_is_not_cached(self, post, page):
+        class DraftView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"draft": User(pk=7)}
+
+        post(DraftView)
+        post(DraftView)
+        assert page.mounts == 2
+
+    def test_user_types_with_the_same_pk_have_separate_entries(self, post, page):
+        class FixedKeyView(CachedView):
+            def get_component_params(self, request, **kwargs):
+                return {"owner": type(request.user).__name__}
+
+            def get_cache_key(self, name, params, state):
+                return "fixed"
+
+        class Customer(SimpleNamespace):
+            pass
+
+        customer = Customer(pk=1, is_authenticated=True)
+        for user in (User(pk=1), customer, User(pk=1), customer):
+            state = json.loads(json.loads(post(FixedKeyView, user).content)["state"])
+            assert state["owner"] == type(user).__name__
+        assert page.mounts == 2
+
+    def test_entry_from_older_release_is_ignored(self, post, page):
+        class FixedKeyView(CachedView):
+            def get_cache_key(self, name, params, state):
+                return "fixed"
+
+        cache.set("fixed", {"html": "old", "state": "{}"})
+        assert "old" not in post(FixedKeyView).content.decode()
+
+
+class TestBaseOrder:
+    def test_cache_mixin_before_permission_view_caches(self, rf, counter_component):
+        class GoodOrder(CacheMixin, PermissionComponentView):
+            permission_required = "app.change"
+
+        user = SimpleNamespace(pk=1, is_authenticated=True, has_perms=lambda perms: True)
+        with patch.object(
+            ComponentView, "dispatch_component", autospec=True, return_value={"state": {}}
+        ) as dispatch:
+            for _ in range(2):
+                request = _mount_request(rf)
+                request.user = user
+                assert GoodOrder.as_view()(request, name="counter").status_code == 200
+        assert dispatch.call_count == 1
+
+    def test_order_that_disables_caching_warns(self):
+        with pytest.warns(RuntimeWarning, match="caches nothing"):
+
+            class BadOrder(PermissionComponentView, CacheMixin):
+                pass

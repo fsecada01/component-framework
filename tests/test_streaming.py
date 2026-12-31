@@ -180,6 +180,19 @@ class TestAsyncStreamDispatch:
 # ---------- format_sse_frame ----------
 
 
+class TestBeforeRender:
+    async def test_runs_once_per_frame(self):
+        class CountingStream(StepStreamComponent):
+            renders = 0
+
+            def before_render(self):
+                self.renders += 1
+
+        component = CountingStream()
+        frames = [f async for f in component.async_stream_dispatch()]
+        assert component.renders == len(frames) == 1
+
+
 class TestFormatSseFrame:
     def test_basic_format(self):
         frame = {"html": "<div>test</div>", "state": {"k": "v"}, "stream_done": False}

@@ -19,7 +19,7 @@ except ImportError as e:
 
     raise _require_extra("flask", "flask") from e
 
-from ..core import Renderer, StateSerializer, registry
+from ..core import Renderer, StateSerializer, has_component_permission, registry
 
 logger = logging.getLogger(__name__)
 
@@ -119,16 +119,23 @@ def component_view(name: str):
 
         {"html": "...", "state": "...", "component_id": "...", "slots": {...}}
 
+    or, for htmx requests (``HX-Request`` header), the rendered HTML alone.
+
     Args:
         name: Registered component name from the URL.
 
     Returns:
         A Flask JSON response with the rendered component, or a JSON error with
-        status 404 (unknown component), 400 (bad request), or 500.
+        status 404 (unknown component), 403 (permission denied), 400 (bad
+        request), or 500.
     """
     component_cls = registry.get(name)
     if not component_cls:
         return jsonify({"error": f"Component '{name}' not found"}), 404
+
+    # Check component-level permissions
+    if not has_component_permission(request, component_cls):
+        return jsonify({"error": "Permission denied"}), 403
 
     try:
         data = _parse_request_data()
@@ -138,8 +145,12 @@ def component_view(name: str):
 
     try:
         component = component_cls(**params)
+        component.permission_request = request
         result = component.dispatch(event=event, payload=payload, state=state)
         result["state"] = StateSerializer.serialize(result["state"])
+        # htmx swaps the response body into the page, so it needs HTML, not JSON
+        if request.headers.get("HX-Request") is not None:
+            return result["html"], 200, {"Content-Type": "text/html; charset=utf-8"}
         return jsonify(result), 200
     except Exception:
         logger.exception(f"Error processing component '{name}'")

@@ -1,10 +1,14 @@
 """Django view adapters for component endpoints."""
 
+import hashlib
 import json
 import logging
+import warnings
 
 try:
     from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
+    from django.core.serializers.json import DjangoJSONEncoder
+    from django.db.models import Model
     from django.http import HttpRequest, JsonResponse
     from django.utils.decorators import method_decorator
     from django.views import View
@@ -16,8 +20,7 @@ except ImportError as e:
 
     raise _require_extra("django", "django") from e
 
-from ..core import Component, StateSerializer, registry
-from ..core.permissions import AllowAny
+from ..core import Component, StateSerializer, has_component_permission, registry
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +47,8 @@ def component_view(request: HttpRequest, name: str) -> JsonResponse:
             return JsonResponse({"error": f"Component '{name}' not found"}, status=404)
 
         # Check component-level permissions
-        for perm_class in getattr(component_cls, "permission_classes", []) or [AllowAny]:
-            if not perm_class().has_permission(request, component_cls):
-                return JsonResponse({"error": "Permission denied"}, status=403)
+        if not has_component_permission(request, component_cls):
+            return JsonResponse({"error": "Permission denied"}, status=403)
 
         # Parse request data (supports both JSON and form-encoded)
         if request.content_type == "application/json":
@@ -94,6 +96,7 @@ def component_view(request: HttpRequest, name: str) -> JsonResponse:
 
         # Create and dispatch component
         component = component_cls(**params)
+        component.permission_request = request
         result = component.dispatch(event=event, payload=payload, state=state)
 
         # Serialize state for response
@@ -167,9 +170,8 @@ class ComponentView(View):
         Returns a JsonResponse (403) if any permission class denies access,
         or None if all permissions are granted.
         """
-        for perm_class in getattr(component_cls, "permission_classes", []) or [AllowAny]:
-            if not perm_class().has_permission(request, component_cls):
-                return JsonResponse({"error": "Permission denied"}, status=403)
+        if not has_component_permission(request, component_cls):
+            return JsonResponse({"error": "Permission denied"}, status=403)
         return None
 
     def post(self, request: HttpRequest, name: str, **kwargs) -> JsonResponse:
@@ -210,7 +212,8 @@ class ComponentView(View):
 
             # Create and dispatch component
             component = self.create_component(component_cls, params)
-            result = self.dispatch_component(component, event, payload, state)
+            component.permission_request = request
+            result = self.run_component(name, component, params, event, payload, state)
 
             # Post-process result
             result = self.post_process_result(result, component)
@@ -283,6 +286,23 @@ class ComponentView(View):
     def create_component(self, component_cls: type[Component], params: dict) -> Component:
         """Create component instance."""
         return component_cls(**params)
+
+    def run_component(
+        self,
+        name: str,
+        component: Component,
+        params: dict,
+        event: str | None,
+        payload: dict,
+        state: dict | None,
+    ) -> dict:
+        """
+        Return the component's result, before post-processing.
+
+        Runs after the permission check, with the final params (including
+        :meth:`get_component_params`). ``CacheMixin`` extends this step.
+        """
+        return self.dispatch_component(component, event, payload, state)
 
     def dispatch_component(
         self, component: Component, event: str | None, payload: dict, state: dict | None
@@ -407,6 +427,9 @@ class ComponentPageView(TemplateView):
     """
     Template view that renders a page with components.
 
+    A component whose ``permission_classes`` deny the request is left out of
+    ``components`` in the template context.
+
     Usage:
         class MyPageView(ComponentPageView):
             template_name = "my_page.html"
@@ -432,12 +455,13 @@ class ComponentPageView(TemplateView):
 
         for component_name, params in self.get_components().items():
             component_cls = registry.get(component_name)
-            if component_cls:
+            if component_cls and has_component_permission(self.request, component_cls):
                 # Add custom params
                 params = self.get_component_params(component_name, params)
 
                 # Render component
                 component = component_cls(**params)
+                component.permission_request = self.request
                 result = component.dispatch()
                 context["components"][component_name] = result
 
@@ -455,26 +479,47 @@ class ComponentPageView(TemplateView):
 # ==================== Mixins ====================
 
 
+class _CacheKeyEncoder(DjangoJSONEncoder):
+    """Encode params for a cache key; raise if a value has no stable identity."""
+
+    def default(self, o):
+        if isinstance(o, Model):
+            if o.pk is None or o._state.adding:
+                raise TypeError("Unsaved model instances cannot be part of a cache key")
+            return [o._meta.label_lower, str(o.pk)]
+        if getattr(o, "is_anonymous", False) is True:
+            return "anonymous"
+        return super().default(o)
+
+
 class CacheMixin:
     """
     Mixin to add caching to component responses via Django's cache framework.
 
-    Caches the JSON result of component dispatches (mount/hydrate only). On
-    subsequent requests with the same component name, params, and state, the
-    cached result is returned directly without re-dispatching the component.
+    Caches the result of component dispatches (mount/hydrate only). On
+    subsequent requests by the same user with the same component name, params,
+    and state, the cached result is used without re-dispatching the component.
+
+    The cache is consulted only after the component's ``permission_classes``
+    have been checked, on every request.
 
     Cache bypass rules:
     - **Event requests** (requests that carry an ``event`` field) are never
       served from or written to the cache. Events mutate component state, so
       caching them would cause stale state to be returned on the next request.
-    - **Non-200 responses** are not stored in the cache. Errors, 404s, and
+    - **Failed requests** are not stored in the cache. Errors, 404s, and
       permission denials must always go through the full request cycle.
+    - **Params without a stable identity** (arbitrary objects, unsaved model
+      instances) cannot be turned into a key, so the request is not cached.
+    - **Slot children with ``permission_classes``** are checked on every
+      request, so a component that has any is not cached.
 
     Attributes:
         cache_timeout: Cache TTL in seconds. Defaults to 60.
 
     Customising the cache key:
-        Override ``get_cache_key`` to produce application-specific keys::
+        Override ``get_cache_key`` to produce application-specific keys.
+        ``params`` includes the values added by ``get_component_params``::
 
             class MyComponentView(CacheMixin, ComponentView):
                 cache_timeout = 300  # 5 minutes
@@ -482,9 +527,14 @@ class CacheMixin:
                 def get_cache_key(self, name, params, state):
                     return f"component:{name}:{params.get('id')}"
 
+        Entries are kept separate per authenticated user whatever the key is.
+        Override ``get_cache_identity`` to change that. Anything else the
+        output depends on (tenant, language) must be in the params or the key.
+
     MRO note:
-        Always place ``CacheMixin`` *before* ``ComponentView`` in the class
-        bases so that this ``post`` override runs first::
+        Always place ``CacheMixin`` *before* ``ComponentView`` (or a subclass
+        of it) in the class bases. In the other order nothing is cached, and a
+        ``RuntimeWarning`` is issued when the class is defined::
 
             class CachedView(CacheMixin, ComponentView):
                 pass
@@ -492,41 +542,86 @@ class CacheMixin:
 
     cache_timeout: int = 60
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        mro = cls.__mro__
+        if ComponentView in mro and mro.index(ComponentView) < mro.index(CacheMixin):
+            warnings.warn(
+                f"{cls.__name__} caches nothing: list CacheMixin before the "
+                "ComponentView class in its bases.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     def get_cache_key(self, name: str, params: dict, state: dict | None) -> str:
         """Generate cache key. Override for custom keys."""
-        import hashlib
+        key_data = json.dumps([name, params, state or {}], sort_keys=True, cls=_CacheKeyEncoder)
+        return f"component:{hashlib.sha256(key_data.encode()).hexdigest()}"
 
-        params_json = json.dumps(params, sort_keys=True)
-        state_json = json.dumps(state or {}, sort_keys=True)
-        key_data = f"{name}:{params_json}:{state_json}"
-        return f"component:{hashlib.md5(key_data.encode()).hexdigest()}"
+    def get_cache_identity(self, request: HttpRequest) -> str | None:
+        """
+        Return the identity a cached result belongs to, or None for a shared one.
 
-    def post(self, request: HttpRequest, name: str, **kwargs) -> JsonResponse:
-        """Check cache before processing. Event requests bypass the cache entirely."""
+        Defaults to the authenticated user's type and primary key. Anonymous
+        requests share entries. Override to return None only when the output is the same
+        for every user allowed to see the component.
+        """
+        user = getattr(request, "user", None)
+        if user is None or not user.is_authenticated:
+            return None
+        pk = getattr(user, "pk", None)
+        if pk is None:
+            pk = getattr(user, "id", None)
+        if pk is None:
+            raise TypeError("Authenticated user has no primary key to cache under")
+        if isinstance(user, Model):
+            label = user._meta.label_lower
+        else:
+            label = f"{type(user).__module__}.{type(user).__qualname__}"
+        return f"{label}:{pk}"
+
+    def run_component(
+        self,
+        name: str,
+        component: Component,
+        params: dict,
+        event: str | None,
+        payload: dict,
+        state: dict | None,
+    ) -> dict:
+        """Use a cached result when there is one. Event requests bypass the cache entirely."""
         from django.core.cache import cache
 
-        # Parse request data — methods provided by ComponentView via MRO
-        data = self.parse_request_data(request)  # type: ignore[unresolved-attribute]  # cooperative mixin
+        def run() -> dict:
+            return super(CacheMixin, self).run_component(  # type: ignore[unresolved-attribute]  # cooperative mixin
+                name, component, params, event, payload, state
+            )
 
         # Event requests mutate state and must never be served from or stored
-        # in the cache. Skip all cache logic and go straight to the parent view.
-        if data.get("event"):
-            return super().post(request, name, **kwargs)  # type: ignore[unresolved-attribute]  # cooperative mixin
+        # in the cache.
+        if event:
+            return run()
 
-        params = self.parse_params(data.get("params", "{}"))  # type: ignore[unresolved-attribute]  # cooperative mixin
-        state = self.parse_state(data.get("state"))  # type: ignore[unresolved-attribute]  # cooperative mixin
+        # Built before dispatch, which may change params and state in place.
+        try:
+            cache_key = self.get_cache_key(name, params, state)
+            identity = self.get_cache_identity(self.request)  # type: ignore[unresolved-attribute]  # set by View.setup()
+        except (TypeError, ValueError) as e:
+            logger.warning("Not caching component '%s': %s", name, e)
+            return run()
+        if identity is not None:
+            digest = hashlib.sha256(json.dumps([identity, cache_key]).encode()).hexdigest()
+            cache_key = f"component-user:{digest}"
 
-        cache_key = self.get_cache_key(name, params, state)
-        cached_result = cache.get(cache_key)
+        cached = cache.get(cache_key)
+        # Entries hold the state as a dict. Releases up to 0.6.0 stored it
+        # serialized, without a permission check, so those are ignored.
+        if isinstance(cached, dict) and isinstance(cached.get("state"), dict):
+            return cached
 
-        if cached_result is not None:
-            return JsonResponse(cached_result)
-
-        # Process normally
-        response = super().post(request, name, **kwargs)  # type: ignore[unresolved-attribute]  # cooperative mixin
-
-        # Only cache successful responses
-        if response.status_code == 200:
-            cache.set(cache_key, json.loads(response.content), self.cache_timeout)
-
-        return response
+        result = run()
+        # Slot children have their own permissions, which a cache hit would skip.
+        if component._slot_permissions:
+            return result
+        cache.set(cache_key, json.loads(json.dumps(result, default=str)), self.cache_timeout)
+        return result

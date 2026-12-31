@@ -10,6 +10,8 @@ except ImportError as e:
 
     raise _require_extra("django", "django") from e
 
+from ..core import Component
+
 
 class DjangoModelMixin:
     """
@@ -40,10 +42,15 @@ class DjangoModelMixin:
     # Provided by cooperating Component base class
     params: dict
     state: dict[str, Any]
+    locked_fields: ClassVar[frozenset[str] | list[str] | tuple[str, ...]]
+
+    # Class default, because Component does not call this __init__ when the
+    # mixin is listed after it
+    instance: Any = None
 
     def __init__(self, **params):
         super().__init__(**params)
-        self.instance: Model | None = None
+        self.instance = None
 
     # ---------- Instance Management ----------
 
@@ -102,6 +109,8 @@ class DjangoModelMixin:
         if commit:
             with transaction.atomic():
                 self.instance.save()
+            # A new record gets its pk here; later requests reload by it
+            self.state["pk"] = self.instance.pk
 
         return self.instance
 
@@ -120,7 +129,13 @@ class DjangoModelMixin:
 
         Returns:
             Tuple of (success, errors_dict)
+
+        Raises:
+            ValueError: If no instance is loaded. A form would create a record.
         """
+        if self.instance is None:
+            raise ValueError("No instance to save")
+
         form_class = self.get_form_class()
         if not form_class:
             # No form validation, update instance directly
@@ -134,6 +149,7 @@ class DjangoModelMixin:
         form = form_class(data, instance=self.instance)
         if form.is_valid():
             self.instance = form.save()
+            self.state["pk"] = self.instance.pk
             return True, {}
         else:
             return False, form.errors.as_dict()
@@ -142,17 +158,49 @@ class DjangoModelMixin:
 
     def mount(self):
         """Load instance on mount."""
-        super().mount()  # type: ignore[unresolved-attribute]  # cooperative mixin; Component provides mount()
+        # The base class's mount() runs first: it may set the params used to load
+        self._call_next("mount")
         self.instance = self.get_instance()
         self.populate_state_from_instance()
+        # Set here too, because an override of the method above may leave it out.
+        # hydrate() takes state without a pk to mean an unsaved record.
+        if self._instance_is_saved():
+            self.state["pk"] = self.instance.pk
+        # ModelFormComponent.mount() has already run when it follows this mixin.
+        # Keep form data that a base class filled in.
+        populate_form = getattr(self, "populate_form_from_instance", None)
+        if populate_form is not None and not self.state.get("form_data"):
+            populate_form()
 
     def hydrate(self, state: dict):
         """Load instance on hydrate."""
-        super().hydrate(state)  # type: ignore[unresolved-attribute]  # cooperative mixin; Component provides hydrate()
+        self._call_next("hydrate", state)
         # Reload instance if PK in state
         if "pk" in state:
             self.params["pk"] = state["pk"]
             self.instance = self.get_instance()
+        elif (
+            self.model
+            and "pk" not in self.locked_fields
+            and not (self.params.get("pk") or self.params.get("id"))
+        ):
+            # No pk means an unsaved record. When pk is locked, or params (which
+            # may come from the client) name a record, the state does not match
+            # that, so no instance is set and save_instance() refuses.
+            self.instance = self.get_instance()
+
+    def _call_next(self, method_name: str, *args) -> None:
+        """Continue the ``super()`` chain, which ends here if the mixin is listed last."""
+        method = getattr(super(), method_name, None)
+        if method is not None:
+            method(*args)
+
+    def _instance_is_saved(self) -> bool:
+        """Return True for a stored record. An unsaved one may have a default pk, e.g. uuid4."""
+        if not self.instance or not self.instance.pk:
+            return False
+        model_state = getattr(self.instance, "_state", None)
+        return not (model_state and model_state.adding)
 
     def populate_state_from_instance(self) -> None:
         """
@@ -164,7 +212,7 @@ class DjangoModelMixin:
             return
 
         # Add PK if instance is saved
-        if self.instance.pk:
+        if self._instance_is_saved():
             self.state["pk"] = self.instance.pk
 
         # Add fields defined in state_fields
@@ -186,7 +234,7 @@ class DjangoModelMixin:
                 setattr(self.instance, field_name, self.state[field_name])
 
 
-class DjangoModelComponent(DjangoModelMixin):
+class DjangoModelComponent(DjangoModelMixin, Component):
     """
     Complete model-bound component.
 

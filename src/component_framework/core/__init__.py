@@ -10,6 +10,7 @@ from .permissions import (
     IsAuthenticated,
     IsStaff,
     IsSuperuser,
+    has_component_permission,
 )
 from .registry import ComponentRegistry, registry
 from .renderer import Renderer
@@ -35,6 +36,7 @@ __all__ = [
     "IsAuthenticated",
     "IsStaff",
     "IsSuperuser",
+    "has_component_permission",
     "ComponentRegistry",
     "registry",
     "Renderer",

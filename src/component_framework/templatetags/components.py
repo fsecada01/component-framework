@@ -6,9 +6,17 @@ from django import template
 from django.utils.html import escape
 from django.utils.safestring import mark_safe
 
-from ..core import StateSerializer, registry
+from ..core import StateSerializer, has_component_permission, registry
 
 register = template.Library()
+
+# The same characters Django's json_script escapes
+_SCRIPT_ESCAPES = {ord(">"): "\\u003E", ord("<"): "\\u003C", ord("&"): "\\u0026"}
+
+
+def _js_literal(value: str | None) -> str:
+    """Encode a value as a JavaScript literal for use inside a script element."""
+    return json_module.dumps(value).translate(_SCRIPT_ESCAPES)
 
 
 @register.simple_tag(takes_context=True)
@@ -20,14 +28,20 @@ def live_component(context: dict, name: str, **params) -> str:
         {% load components %}
         {% live_component "counter" initial=5 %}
         {% live_component "order_form" pk=order.id %}
+
+    Renders nothing when the component's ``permission_classes`` deny the
+    request. They need ``request`` in the template context.
     """
     # Get component class
     component_cls = registry.get(name)
     if not component_cls:
         return f"<!-- Component '{name}' not found -->"
+    if not has_component_permission(context.get("request"), component_cls):
+        return ""
 
     # Create component
     component = component_cls(**params)
+    component.permission_request = context.get("request")
 
     # Dispatch (initial render)
     result = component.dispatch()
@@ -60,8 +74,11 @@ def htmx_component(context: dict, name: str, **params) -> dict:
     component_cls = registry.get(name)
     if not component_cls:
         return {"error": f"Component '{name}' not found"}
+    if not has_component_permission(context.get("request"), component_cls):
+        return {"error": "Permission denied"}
 
     component = component_cls(**params)
+    component.permission_request = context.get("request")
     result = component.dispatch()
 
     return {
@@ -88,15 +105,21 @@ def component_errors(errors_dict: dict | None, field_name: str) -> list:
 
 
 @register.simple_tag
-def component_js(component_id: str) -> str:
+def component_js(component_id: str, name: str | None = None) -> str:
     """
     Generate JavaScript for component WebSocket connection.
 
     Usage:
         {% component_js component.id %}
+        {% component_js component.id "counter" %}
+
+    Pass the registered component name to also receive updates that other
+    clients broadcast from that component. Without it, only updates pushed by
+    the server arrive.
     """
-    # Safely encode the component_id for embedding in JavaScript
-    safe_id = json_module.dumps(str(component_id))
+    # Safely encode the values for embedding in JavaScript
+    safe_id = _js_literal(str(component_id))
+    safe_name = _js_literal(None if name is None else str(name))
     js = f"""
     <script>
     (function() {{
@@ -108,6 +131,7 @@ def component_js(component_id: str) -> str:
             // Subscribe to component updates
             ws.send(JSON.stringify({{
                 type: 'subscribe',
+                component: {safe_name},
                 component_id: componentId
             }}));
         }};
@@ -152,9 +176,12 @@ def cotton_component(context: dict, name: str, **attrs) -> str:
     component_cls = registry.get(name)
     if not component_cls:
         return f"<!-- Component '{name}' not found -->"
+    if not has_component_permission(context.get("request"), component_cls):
+        return ""
 
     # Create component
     component = component_cls(**attrs)
+    component.permission_request = context.get("request")
 
     # Dispatch
     result = component.dispatch()

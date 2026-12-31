@@ -6,6 +6,8 @@ import logging
 from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
+from .permissions import has_component_permission
+
 if TYPE_CHECKING:
     from .permissions import BasePermission
 
@@ -40,11 +42,18 @@ class Component:
         Components can declare named slots via the ``slots`` class variable.
         Child components are assigned to slots with ``fill_slot()`` and their
         rendered HTML is available in the template context under ``slots``.
+        A child whose ``permission_classes`` deny the request renders as ``""``.
     """
 
     template_name: str | None = None
     renderer = None
     permission_classes: ClassVar[list[type["BasePermission"]]] = []
+    permission_request: Any = None
+    """Request that slot children are checked against. The bundled adapters set it.
+
+    Set it before ``dispatch()`` when calling a component directly. While it is
+    None, children whose permission classes need a user are not rendered.
+    """
     slots: ClassVar[list[str]] = []
     """Slot names this component accepts. Empty list means *any* slot name is accepted."""
     locked_fields: ClassVar[frozenset[str] | list[str] | tuple[str, ...]] = frozenset()
@@ -65,6 +74,8 @@ class Component:
         self.id = params.get("component_id") or self._generate_id()
         self._mounted = False
         self._slot_components: dict[str, Component] = {}
+        # Child classes with permissions met while rendering: was one rendered?
+        self._slot_permissions: dict[type[Component], bool] = {}
 
     # ---------- Lifecycle ----------
 
@@ -157,13 +168,29 @@ class Component:
         """
         Render all filled slot components.
 
+        Each child's ``permission_classes`` are checked against
+        :attr:`permission_request`, which is passed down to nested children.
+
         Returns:
-            Dict mapping slot names to their rendered HTML strings.
+            Dict mapping slot names to their rendered HTML strings, or to
+            ``""`` for a child the request may not see.
         """
         rendered: dict[str, str] = {}
         for name, child in self._slot_components.items():
-            rendered[name] = child.render()
+            if self.permission_request is not None:
+                child.permission_request = self.permission_request
+            child_cls = type(child)
+            allowed = has_component_permission(child.permission_request, child_cls)
+            if child_cls.permission_classes:
+                self._note_slot_permission(child_cls, allowed)
+            rendered[name] = child.render() if allowed else ""
+            for nested_cls, was_rendered in child._slot_permissions.items():
+                self._note_slot_permission(nested_cls, was_rendered)
         return rendered
+
+    def _note_slot_permission(self, child_cls: type["Component"], rendered: bool) -> None:
+        """Record that the output depends on *child_cls*'s permissions."""
+        self._slot_permissions[child_cls] = rendered or self._slot_permissions.get(child_cls, False)
 
     # ---------- Optimistic UI ----------
 
@@ -203,6 +230,14 @@ class Component:
 
     # ---------- Events ----------
 
+    def _prepare_event(self, event: str, payload: dict) -> dict | None:
+        """
+        Hook run before an event handler on every path: sync, async, and streaming.
+
+        Returns the keyword arguments for the handler, or None to skip it.
+        """
+        return payload
+
     def handle_event(self, event: str, payload: dict):
         """
         Route event to a **synchronous** handler method.
@@ -231,7 +266,9 @@ class Component:
             )
 
         try:
-            handler(**payload)
+            kwargs = self._prepare_event(event, payload)
+            if kwargs is not None:
+                handler(**kwargs)
         except TypeError as e:
             raise ComponentError(f"Invalid payload for {event}: {e}") from e
         except Exception as e:
@@ -258,9 +295,11 @@ class Component:
             raise EventNotFoundError(f"No handler for event: {event}")
 
         try:
-            result = handler(**payload)
-            if inspect.isawaitable(result):
-                await result
+            kwargs = self._prepare_event(event, payload)
+            if kwargs is not None:
+                result = handler(**kwargs)
+                if inspect.isawaitable(result):
+                    await result
         except TypeError as e:
             raise ComponentError(f"Invalid payload for {event}: {e}") from e
         except Exception as e:

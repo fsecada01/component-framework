@@ -1,10 +1,12 @@
 """Tests for FormComponent and ModelFormComponent."""
 
+import pytest
 from pydantic import BaseModel, Field
 
-from component_framework.core.component import Component
+from component_framework.core.component import Component, ComponentError
 from component_framework.core.form import FormComponent
 from component_framework.core.renderer import Renderer
+from component_framework.core.streaming import StreamingComponent
 
 
 class MockRenderer(Renderer):
@@ -191,3 +193,61 @@ class TestFormDispatch:
         )
         assert result2["state"]["is_valid"] is True
         assert result2["state"]["saved"] is True
+
+
+# ---------- Same submit behaviour on every dispatch path ----------
+
+
+class StreamingUserForm(UserForm, StreamingComponent):
+    pass
+
+
+class AsyncSubmitForm(UserForm):
+    async def on_submit(self):
+        self.state["saved"] = self.validated_data["name"]
+
+
+async def _submit_sync(form, payload):
+    return form.dispatch(event="submit", payload=payload)
+
+
+async def _submit_async(form, payload):
+    return await form.async_dispatch(event="submit", payload=payload)
+
+
+async def _submit_stream(form, payload):
+    return [f async for f in form.async_stream_dispatch(event="submit", payload=payload)][-1]
+
+
+@pytest.mark.parametrize("submit", [_submit_sync, _submit_async, _submit_stream])
+class TestSubmitOnEveryPath:
+    @pytest.fixture(autouse=True)
+    def _setup_renderer(self, monkeypatch):
+        monkeypatch.setattr(Component, "renderer", MockRenderer())
+
+    async def test_valid_data_is_validated_and_submitted(self, submit):
+        form = StreamingUserForm()
+        result = await submit(form, {"form_data": {"name": "Alice", "age": "30"}})
+        assert form.validated_data == {"name": "Alice", "age": 30}
+        assert result["state"]["is_valid"] is True
+        assert result["state"]["saved"] is True
+
+    @pytest.mark.parametrize("payload", [{}, {"form_data": {"name": "Alice", "age": -1}}])
+    async def test_invalid_data_does_not_reach_on_submit(self, submit, payload):
+        form = StreamingUserForm()
+        result = await submit(form, payload)
+        assert result["state"]["submitted"] is True
+        assert result["state"]["is_valid"] is False
+        assert "saved" not in result["state"]
+        assert form.field_errors
+
+
+class TestAsyncOnSubmit:
+    async def test_awaited_on_async_path(self):
+        form = AsyncSubmitForm()
+        await form.async_handle_event("submit", {"form_data": {"name": "Alice", "age": 30}})
+        assert form.state["saved"] == "Alice"
+
+    def test_rejected_on_sync_path(self):
+        with pytest.raises(ComponentError, match="is async"):
+            AsyncSubmitForm().handle_event("submit", {"form_data": {"name": "A", "age": 3}})

@@ -121,24 +121,22 @@ class FormComponent(Component):
         if field in self.field_errors:
             del self.field_errors[field]
 
-    def handle_event(self, event: str, payload: dict):
-        """Handle events with automatic validation for submit."""
-        if event == "submit":
-            # Extract form data
-            form_data = payload.get("form_data", self.state.get("form_data", {}))
-            self.state["form_data"] = form_data
-            self.state["submitted"] = True
+    def _prepare_event(self, event: str, payload: dict) -> dict | None:
+        """Validate a submit before ``on_submit`` runs, and skip it when invalid."""
+        if event != "submit":
+            return super()._prepare_event(event, payload)
 
-            # Validate
-            is_valid = self.validate(form_data)
-            self.state["is_valid"] = is_valid
+        # Extract form data
+        form_data = payload.get("form_data", self.state.get("form_data", {}))
+        self.state["form_data"] = form_data
+        self.state["submitted"] = True
 
-            if is_valid:
-                # Call submit handler
-                self.on_submit()
-        else:
-            # Regular event handling
-            super().handle_event(event, payload)
+        # Validate
+        is_valid = self.validate(form_data)
+        self.state["is_valid"] = is_valid
+
+        # on_submit takes no arguments: it reads self.validated_data
+        return {} if is_valid else None
 
     # ---------- Context ----------
 
@@ -161,7 +159,7 @@ class ModelFormComponent(FormComponent):
     Form component with model instance support.
 
     Combines FormComponent validation with model persistence.
-    Works with DjangoModelMixin or similar patterns.
+    Works with DjangoModelMixin, listed before or after this class.
     """
 
     # Provided by DjangoModelMixin or subclass
@@ -171,10 +169,27 @@ class ModelFormComponent(FormComponent):
     def mount(self):
         """Initialize form with instance data."""
         super().mount()
+        self._run_later_mixin("mount")
 
         # Populate form from instance if available
         if self.instance:
             self.populate_form_from_instance()
+
+    def hydrate(self, state: dict):
+        """Restore state and reload the instance."""
+        super().hydrate(state)
+        self._run_later_mixin("hydrate", state)
+
+    def _run_later_mixin(self, method_name: str, *args) -> None:
+        """
+        Call *method_name* on a mixin that follows Component in the MRO.
+
+        Component ends the ``super()`` chain, so a mixin listed after this
+        class would otherwise never load its instance.
+        """
+        method = getattr(super(Component, self), method_name, None)
+        if method is not None:
+            method(*args)
 
     def populate_form_from_instance(self):
         """Populate form data from model instance."""
@@ -198,3 +213,7 @@ class ModelFormComponent(FormComponent):
         # Save instance (if method exists)
         if hasattr(self, "save_instance"):
             self.save_instance()  # type: ignore[call-non-callable]  # provided by DjangoModelMixin via MRO
+
+        # Show the saved values, not the ones loaded before the update
+        if hasattr(self, "populate_state_from_instance"):
+            self.populate_state_from_instance()  # type: ignore[call-non-callable]  # provided by DjangoModelMixin via MRO

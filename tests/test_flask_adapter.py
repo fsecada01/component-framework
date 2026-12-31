@@ -164,3 +164,18 @@ class TestComponentEndpoint:
         )
         assert resp.status_code == 500
         assert resp.get_json()["error"] == "Internal server error"
+
+
+# ---------- htmx content negotiation (HX-Request header) ----------
+
+
+class TestHtmxContentNegotiation:
+    def test_htmx_request_gets_html(self, client):
+        response = client.post("/components/counter", json={}, headers={"HX-Request": "true"})
+        assert response.status_code == 200
+        assert response.content_type.startswith("text/html")
+        assert response.text.startswith("<div")
+
+    def test_other_requests_get_json(self, client):
+        response = client.post("/components/counter", json={})
+        assert response.content_type.startswith("application/json")

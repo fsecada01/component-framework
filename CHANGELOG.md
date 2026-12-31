@@ -7,6 +7,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`DjangoCottonRenderer` no longer puts context values into template
+  source.** Values, including `component_id`, are passed through the template
+  context. All earlier versions are affected; apps that use this renderer
+  should upgrade. `DjangoRenderer` and the Jinja renderers are not affected.
+- `{% component_js %}` escapes `<`, `>` and `&` in the component id and name it
+  writes into the script, as Django's `json_script` does.
+- **`permission_classes` are now enforced by every adapter.** One shared
+  check, `has_component_permission()`, runs before a component is created in
+  the FastAPI, Litestar, Flask, and Django endpoints, the streaming
+  endpoints, and all WebSocket handlers. Previously only the Django views
+  checked them. The Django render tags and `ComponentPageView` check them too.
+- The check fails closed: a permission class that cannot be instantiated,
+  raises, or returns anything other than `True` denies access.
+- `DjangoModelPermission` denies access when the component has no
+  `permission_required`. It used to allow it.
+- Child components in slots are checked against the request, at every level.
+  A denied child renders as an empty string.
+- `BasePermission` is abstract. Its `has_permission()` used to return `True`.
+- `CacheMixin` uses the cache only after the permission check, and keeps
+  entries separate per authenticated user.
+- WebSocket updates go only to subscribers the component's permissions allow.
+  `push_update()`, `broadcast_update()`, and `broadcast_component_update()`
+  require the component class.
+- A client's `broadcast` request reaches only subscribers that named the same
+  component when subscribing.
+
+### Changed
+
+Check these before upgrading:
+
+- **The `django` extra requires django-cotton 2.9 or later** (was 0.9).
+  `DjangoCottonRenderer` relies on how it quotes attribute values.
+- **FastAPI, Litestar, Flask, and WebSocket apps must supply the user** for
+  components that declare `permission_classes`, or those requests get a 403
+  (over WebSocket, an error message). An access check on the route is not
+  enough on its own. See `docs/PERMISSIONS.md`.
+- A Django template that renders a component with `permission_classes` needs
+  `request` in its context, otherwise the tag renders nothing.
+  `ComponentPageView` leaves a denied component out of `components`.
+- A permission class that calls `super().has_permission()` on
+  `BasePermission` now gets `False`.
+- **`push_update()`, `broadcast_update()`, and `broadcast_component_update()`
+  have a new required argument, `component_cls`.** Calls without it raise
+  `TypeError`. It takes a component class, a list of classes, or the rendered
+  instance. For a component with slot children, use the instance or a list, so
+  that the children's permissions are checked too. For content anyone may see,
+  use `push_public_update()` or `broadcast_public_component_update()`.
+- To receive updates broadcast by other clients, a WebSocket client must add
+  `"component": "<name>"` to its `subscribe` message. `{% component_js %}`
+  takes the name as an optional second argument. Updates pushed by the server
+  do not need it.
+- A permission class must return `True` itself, not another truthy value.
+- Code that dispatches components directly must set
+  `component.permission_request` for slot children that need a user.
+- `CacheMixin`: `get_cache_key()` now receives the params from
+  `get_component_params()`; `post_process_result()` runs on cache hits as
+  well; params with no stable identity, and components with a protected slot
+  child, are not cached. Override
+  `get_cache_identity()` to share entries between users.
+- Defining a class with `CacheMixin` after the view class, which caches
+  nothing, issues a `RuntimeWarning`.
+- FastAPI and Flask component endpoints return the HTML fragment for requests
+  with an `HX-Request` header, as Litestar already did. Other requests still
+  get JSON.
+- An exception in a synchronous `FormComponent.on_submit()` is raised as
+  `ComponentError`, with the original as its cause, like any other handler.
+  A `ValueError` there therefore gives a 500, not a 400, in `ComponentView`.
+- On the async path `on_submit()` is called without arguments, as it already
+  was on the sync path.
+
+### Fixed
+
+- `DjangoCottonRenderer` renders the component instead of returning the
+  `<c-...>` tag. It raises `ValueError` for an invalid component name, and does
+  not pass context keys that are not valid template variable names.
+- `FormComponent` validates submits on the async and streaming paths, not only
+  the synchronous one, and `async def on_submit()` is awaited.
+- `DjangoModelComponent` is a `Component`, so it can be created and dispatched
+  as documented.
+- `ModelFormComponent` works with `DjangoModelMixin` in either base order: the
+  form is filled from the instance, and a submit saves it. A new record's `pk`
+  is kept in state, so submitting again updates it. This includes models whose
+  `pk` has a default, such as a UUID.
+- `DjangoModelMixin` components can save a new record after a mount round trip.
+  State without a `pk` now loads a new instance, unless `pk` is a locked field
+  or `params` name a record. `mount()` always puts a stored record's `pk` in
+  state, also when `populate_state_from_instance()` is overridden. List `pk` in
+  `locked_fields` to keep it from the client.
+- `DjangoModelMixin.validate_and_save()` keeps a new record's `pk` in state, and
+  raises `ValueError` when no instance is loaded, as `save_instance()` does.
+- `before_render()` runs once per streamed frame instead of twice.
+- `docs/CBV_GUIDE.md` showed the `CacheMixin` order that caches nothing.
+
 ## [0.6.0] - 2026-07-30
 
 First release published to PyPI. No behavioural change from `0.6.0b0` — the

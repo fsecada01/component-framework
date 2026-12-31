@@ -42,7 +42,7 @@ fastapi = [
 ]
 django = [
     "django>=4.2",
-    "django-cotton>=0.9",
+    "django-cotton>=2.9",
     "channels>=4.0",
     "channels-redis>=4.1",
 ]
