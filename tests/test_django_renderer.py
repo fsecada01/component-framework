@@ -1,6 +1,7 @@
 """Tests for Django renderer implementations."""
 
 import json
+from html.parser import HTMLParser
 
 import pytest
 
@@ -53,6 +54,21 @@ COTTON_TEMPLATES = [
 TEXT = "{{ secret }}{% now 'Y' %}{# note #}\"><b>"
 
 
+class QuotedName:
+    """An object, such as a model instance, whose text starts and ends with a quote."""
+
+    def __str__(self):
+        return f'"{TEXT}"'
+
+
+def tags_in(html: str) -> list[str]:
+    tags = []
+    parser = HTMLParser()
+    parser.handle_starttag = lambda tag, attrs: tags.append(tag)
+    parser.feed(html)
+    return tags
+
+
 @pytest.fixture
 def cotton(settings):
     pytest.importorskip("django_cotton")
@@ -79,6 +95,10 @@ class TestDjangoCottonRenderer:
     def test_values_are_escaped_in_the_attribute_string(self, cotton):
         html = cotton.render("forms.attrs", {"title": TEXT, "secret": "SECRET"})
         assert f'title="{escape(TEXT)}"' in html
+
+    @pytest.mark.parametrize("value", [{"name": TEXT}, {"a": [{"b": TEXT}]}, [TEXT], QuotedName()])
+    def test_other_values_stay_inside_their_attribute(self, cotton, value):
+        assert tags_in(cotton.render("forms.attrs", {"state": value})) == ["p"]
 
     def test_safe_strings_are_not_escaped_again(self, cotton):
         html = cotton.render("widget", {"component_id": mark_safe("a&amp;b")})

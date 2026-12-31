@@ -44,7 +44,7 @@ class DjangoRenderer(Renderer):
 
 
 class DjangoCottonRenderer(Renderer):
-    """Renderer using django-cotton components (django-cotton 1.0 or later)."""
+    """Renderer using django-cotton components (django-cotton 2.9 or later)."""
 
     def render(self, template_name: str, context: dict) -> str:
         """
@@ -52,8 +52,9 @@ class DjangoCottonRenderer(Renderer):
 
         Only the component name and the context's key names become template
         source. Values are passed through the template context, so they are
-        never compiled. String values are HTML-escaped unless marked safe,
-        because cotton outputs ``{{ attrs }}`` without autoescaping.
+        never compiled. String values are HTML-escaped unless marked safe.
+        Other values, such as ``state``, are passed unchanged; cotton 2.9 or
+        later quotes them when a template outputs ``{{ attrs }}``.
 
         Args:
             template_name: Cotton component name (e.g., 'counter' or 'forms.input')

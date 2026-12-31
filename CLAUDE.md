@@ -204,7 +204,7 @@ All Beta roadmap items are implemented and test-covered:
 ### Django
 - django >= 4.2
 - channels >= 4.0 (WebSocket)
-- django-cotton >= 0.9 (optional)
+- django-cotton >= 2.9 (optional)
 
 ### Development
 - pytest >= 7.4

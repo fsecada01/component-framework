@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Check these before upgrading:
 
+- **The `django` extra requires django-cotton 2.9 or later** (was 0.9).
+  `DjangoCottonRenderer` relies on how it quotes attribute values.
 - **FastAPI, Litestar, Flask, and WebSocket apps must supply the user** for
   components that declare `permission_classes`, or those requests get a 403
   (over WebSocket, an error message). An access check on the route is not
@@ -80,9 +82,8 @@ Check these before upgrading:
 ### Fixed
 
 - `DjangoCottonRenderer` renders the component instead of returning the
-  `<c-...>` tag. It needs django-cotton 1.0 or later, raises `ValueError` for
-  an invalid component name, and does not pass context keys that are not valid
-  template variable names.
+  `<c-...>` tag. It raises `ValueError` for an invalid component name, and does
+  not pass context keys that are not valid template variable names.
 - `FormComponent` validates submits on the async and streaming paths, not only
   the synchronous one, and `async def on_submit()` is awaited.
 - `DjangoModelComponent` is a `Component`, so it can be created and dispatched
@@ -96,7 +97,8 @@ Check these before upgrading:
   or `params` name a record. `mount()` always puts a stored record's `pk` in
   state, also when `populate_state_from_instance()` is overridden. List `pk` in
   `locked_fields` to keep it from the client.
-- `DjangoModelMixin.validate_and_save()` keeps a new record's `pk` in state.
+- `DjangoModelMixin.validate_and_save()` keeps a new record's `pk` in state, and
+  raises `ValueError` when no instance is loaded, as `save_instance()` does.
 - `before_render()` runs once per streamed frame instead of twice.
 - `docs/CBV_GUIDE.md` showed the `CacheMixin` order that caches nothing.
 
