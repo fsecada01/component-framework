@@ -129,7 +129,13 @@ class DjangoModelMixin:
 
         Returns:
             Tuple of (success, errors_dict)
+
+        Raises:
+            ValueError: If no instance is loaded. A form would create a record.
         """
+        if self.instance is None:
+            raise ValueError("No instance to save")
+
         form_class = self.get_form_class()
         if not form_class:
             # No form validation, update instance directly

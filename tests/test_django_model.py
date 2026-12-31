@@ -414,6 +414,23 @@ def test_state_without_a_pk_does_not_load_the_record_named_in_params(key):
     assert [g.name for g in Group.objects.all()] == ["before"]
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("with_form", [True, False])
+@pytest.mark.parametrize("reason", ["locked pk", "record named in params"])
+def test_validate_and_save_without_an_instance_is_refused(reason, with_form):
+    group = Group.objects.create(name="before")
+    component = GroupEditor(pk=group.pk)
+    if reason == "locked pk":
+        component = GroupEditor()
+        component.locked_fields = ["pk"]
+    if with_form:
+        component.form_class = modelform_factory(Group, fields=["name"])
+    component.hydrate({"name": "y"})
+    with pytest.raises(ValueError, match="No instance to save"):
+        component.validate_and_save({"name": "x"})
+    assert [g.name for g in Group.objects.all()] == ["before"]
+
+
 class CustomPopulate:
     """Chooses its own state fields, without the pk."""
 
